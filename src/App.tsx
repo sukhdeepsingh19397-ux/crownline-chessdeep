@@ -119,8 +119,13 @@ function saveSeatToken(code: string, token: string): void {
 export default function App() {
   const initialRoomParam = useMemo(() => getInitialRoomParam(), []);
 
-  // Platform & appearance
-  const [isTvMode, setIsTvMode] = useState(false);
+  // Platform & appearance (auto-detect Android TV / Google TV / Fire TV / Smart TV)
+  const [isTvMode, setIsTvMode] = useState(() => {
+    if (typeof navigator === 'undefined') return false;
+    return /(tv|aft|bravia|smarttv|androidtv|googletv|shield|mibox|crkey|webos|tizen)/i.test(
+      navigator.userAgent,
+    );
+  });
   const [boardTheme, setBoardTheme] = useState<BoardTheme>('walnut');
   const [soundOn, setSoundOn] = useState(true);
   const [showBlueprint, setShowBlueprint] = useState(false);
@@ -1107,7 +1112,10 @@ export default function App() {
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-8 items-start">
               {/* Left / Center: Eval Bar + Board + Player Strips */}
               <div className="lg:col-span-8 flex flex-col items-center">
-                <div className="w-full max-w-[680px] flex flex-col gap-2.5">
+                <div
+                  className="w-full flex flex-col gap-2"
+                  style={{ maxWidth: 'min(680px, max(280px, calc(100dvh - 228px)))' }}
+                >
                   {/* Top Player Strip */}
                   <div className="flex items-center justify-between gap-3 px-1">
                     <div className="flex items-center gap-2.5 min-w-0">

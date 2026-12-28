@@ -85,7 +85,10 @@ export function GameSetupView({
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
         {/* Left: Focal Board Showcase (Desktop / TV) */}
         <div className="lg:col-span-6 order-2 lg:order-1">
-          <div className="max-w-[500px] mx-auto">
+          <div
+            className="w-full mx-auto"
+            style={{ maxWidth: 'min(500px, max(280px, calc(100dvh - 200px)))' }}
+          >
             <Board
               fen={PREVIEW_FEN}
               orientation="w"

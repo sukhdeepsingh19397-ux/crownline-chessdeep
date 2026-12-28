@@ -53,7 +53,7 @@ export function EvalBar({ scoreCp, mateIn, flipped = false, orientation = 'verti
 
   return (
     <div
-      className="w-7 sm:w-8 h-full rounded-md overflow-hidden bg-[#25282E] border border-white/10 relative flex flex-col justify-end select-none shrink-0"
+      className="w-7 sm:w-8 self-stretch min-h-0 rounded-md overflow-hidden bg-[#25282E] border border-white/10 relative flex flex-col justify-end select-none shrink-0"
       aria-label={`Position evaluation ${label}`}
     >
       <div
