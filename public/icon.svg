@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+  <rect width="512" height="512" rx="96" fill="#14171B" />
+  <rect x="44" y="44" width="424" height="424" rx="72" fill="#1B1F25" stroke="#D4A34A" stroke-width="8" stroke-opacity="0.35" />
+  <!-- Subtle chessboard inlay -->
+  <g opacity="0.16">
+    <rect x="136" y="136" width="120" height="120" fill="#D4A34A" />
+    <rect x="256" y="256" width="120" height="120" fill="#D4A34A" />
+  </g>
+  <!-- Stylized Crownline Chess King/Crown Emblem -->
+  <g fill="#D4A34A" stroke="#F0C451" stroke-width="6" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M256 106v44M234 128h44" fill="none" stroke-width="14" />
+    <path d="M164 342l-22-122 68 42 46-84 46 84 68-42-22 122H164z" />
+    <rect x="158" y="362" width="196" height="32" rx="10" />
+  </g>
+</svg>

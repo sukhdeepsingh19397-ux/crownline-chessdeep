@@ -1,0 +1,1585 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Chess, type Square } from 'chess.js';
+import {
+  ChevronLeft,
+  ChevronRight,
+  Flag,
+  FlipVertical2,
+  Handshake,
+  Lightbulb,
+  Palette,
+  RotateCcw,
+  ShieldCheck,
+  Undo2,
+  Volume2,
+  VolumeX,
+} from 'lucide-react';
+import type {
+  BoardTheme,
+  ClientWsMessage,
+  DifficultyLevel,
+  EngineMoveSuggestion,
+  GameEndReason,
+  GameMode,
+  GameStatus,
+  LastMoveAnalysis,
+  MoveRecord,
+  PlayerColor,
+  PromotionPiece,
+  PublicRoomState,
+  ServerWsMessage,
+  TimeControlOption,
+} from './shared/types.ts';
+import { DIFFICULTY_META, TIME_CONTROLS } from './shared/types.ts';
+import {
+  isEvalBarAllowed,
+  isHintAllowed,
+  isMoveAnalysisAllowed,
+} from './shared/hintPolicy.ts';
+import {
+  analyzeLastMoveGuarded,
+  computeEngineBestMove,
+  evaluatePosition,
+  getCapturedMaterial,
+  requestGuardedHint,
+} from './shared/engine.ts';
+import { Board } from './components/Board.tsx';
+import { EvalBar } from './components/EvalBar.tsx';
+import { ChessPiece } from './components/ChessPiece.tsx';
+import { GameSetupView } from './components/GameSetupView.tsx';
+import { MultiplayerLobby } from './components/MultiplayerLobby.tsx';
+import { PostGameModal } from './components/PostGameModal.tsx';
+import { FlutterBlueprintModal } from './components/FlutterBlueprintModal.tsx';
+import { ApkGuideSlides } from './components/ApkGuideSlides.tsx';
+import { OfflineBanner } from './components/PWAInstallButton.tsx';
+import {
+  playCaptureSound,
+  playCastleSound,
+  playCheckSound,
+  playFocusTickSound,
+  playGameEndSound,
+  playMoveSound,
+  setSoundEnabled,
+} from './utils/sound.ts';
+
+const FILES = ['a', 'b', 'c', 'd', 'e', 'f', 'g', 'h'] as const;
+const BOARD_THEMES: BoardTheme[] = ['walnut', 'forest', 'slate'];
+
+function formatClock(ms: number): string {
+  const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
+  const mins = Math.floor(totalSeconds / 60);
+  const secs = totalSeconds % 60;
+  return `${mins}:${secs.toString().padStart(2, '0')}`;
+}
+
+function resolveResultFromChess(chess: Chess): { winner: PlayerColor | 'draw'; reason: GameEndReason } | null {
+  if (chess.isCheckmate()) {
+    return { winner: chess.turn() === 'w' ? 'b' : 'w', reason: 'checkmate' };
+  }
+  if (chess.isStalemate()) return { winner: 'draw', reason: 'stalemate' };
+  if (chess.isInsufficientMaterial()) return { winner: 'draw', reason: 'insufficient_material' };
+  if (chess.isThreefoldRepetition()) return { winner: 'draw', reason: 'threefold_repetition' };
+  if (chess.isDrawByFiftyMoves()) return { winner: 'draw', reason: 'fifty_move_rule' };
+  return null;
+}
+
+const QUALITY_LABELS: Record<LastMoveAnalysis['quality'], { label: string; color: string }> = {
+  best: { label: 'Best', color: '#10B981' },
+  excellent: { label: 'Excellent', color: '#34D399' },
+  good: { label: 'Good', color: '#94A3B8' },
+  inaccuracy: { label: 'Inaccuracy', color: '#F59E0B' },
+  mistake: { label: 'Mistake', color: '#F97316' },
+  blunder: { label: 'Blunder', color: '#EF4444' },
+};
+
+const START_FEN = new Chess().fen();
+
+function getInitialRoomParam(): string {
+  if (typeof window === 'undefined') return '';
+  const params = new URLSearchParams(window.location.search);
+  return (params.get('room') ?? '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+}
+
+function getSavedSeatToken(code: string): string | undefined {
+  try {
+    return localStorage.getItem(`crownline_seat_${code}`) ?? undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function saveSeatToken(code: string, token: string): void {
+  try {
+    localStorage.setItem(`crownline_seat_${code}`, token);
+  } catch {
+    // Ignore storage errors
+  }
+}
+
+export default function App() {
+  const initialRoomParam = useMemo(() => getInitialRoomParam(), []);
+
+  // Platform & appearance
+  const [isTvMode, setIsTvMode] = useState(false);
+  const [boardTheme, setBoardTheme] = useState<BoardTheme>('walnut');
+  const [soundOn, setSoundOn] = useState(true);
+  const [showBlueprint, setShowBlueprint] = useState(false);
+  const [showApkSlides, setShowApkSlides] = useState(false);
+
+  // High-level game state
+  const [mode, setMode] = useState<GameMode>('computer');
+  const [status, setStatus] = useState<GameStatus>('setup');
+  const [isPostGameReview, setIsPostGameReview] = useState(false);
+  const [showEndModal, setShowEndModal] = useState(false);
+  const [setupError, setSetupError] = useState<string | null>(null);
+  const [setupBusy, setSetupBusy] = useState(false);
+  const [toast, setToast] = useState<string | null>(null);
+
+  // Game settings
+  const [difficulty, setDifficulty] = useState<DifficultyLevel>('intermediate');
+  const [playerColor, setPlayerColor] = useState<PlayerColor>('w');
+  const [orientation, setOrientation] = useState<PlayerColor>('w');
+  const [flipLocalEachTurn, setFlipLocalEachTurn] = useState(true);
+  const [timeControl, setTimeControl] = useState<TimeControlOption>(TIME_CONTROLS[3]);
+
+  // Board state (shared for local & computer, mirrored from server in friend mode)
+  const [fen, setFen] = useState<string>(START_FEN);
+  const [moves, setMoves] = useState<MoveRecord[]>([]);
+  const [lastMove, setLastMove] = useState<{ from: string; to: string } | null>(null);
+  const [result, setResult] = useState<{ winner: PlayerColor | 'draw'; reason: GameEndReason } | null>(null);
+  const [clocksMs, setClocksMs] = useState<{ w: number; b: number } | null>(null);
+  const [reviewPly, setReviewPly] = useState<number | null>(null);
+
+  // Computer mode coaching toggles
+  const [showBestMove, setShowBestMove] = useState(false);
+  const [showEvalBar, setShowEvalBar] = useState(true);
+  const [analyzeLastEnabled, setAnalyzeLastEnabled] = useState(true);
+  const [localHintsEnabled] = useState(false); // Strictly disabled by default in Local mode
+  const [hintSuggestion, setHintSuggestion] = useState<EngineMoveSuggestion | null>(null);
+  const [evalScore, setEvalScore] = useState<{ scoreCp: number; mateIn: number | null }>({
+    scoreCp: 0,
+    mateIn: null,
+  });
+  const [lastAnalysis, setLastAnalysis] = useState<LastMoveAnalysis | null>(null);
+  const [engineThinking, setEngineThinking] = useState(false);
+
+  // Multiplayer state
+  const [roomState, setRoomState] = useState<PublicRoomState | null>(null);
+  const [myRole, setMyRole] = useState<PlayerColor | 'spectator'>('w');
+  const [myToken, setMyToken] = useState<string | null>(null);
+  const [wsConnected, setWsConnected] = useState(false);
+  const wsRef = useRef<WebSocket | null>(null);
+  const reconnectTimerRef = useRef<number | null>(null);
+  const activeRoomCodeRef = useRef<string | null>(null);
+
+  // Android TV D-pad cursor state
+  const [focusedSquare, setFocusedSquare] = useState<string>('e2');
+  const [selectedSquare, setSelectedSquare] = useState<string | null>(null);
+
+  const showToast = useCallback((msg: string) => {
+    setToast(msg);
+    window.setTimeout(() => {
+      setToast((prev) => (prev === msg ? null : prev));
+    }, 3200);
+  }, []);
+
+  // Derive authoritative Fair-Play Policy Context
+  const policyContext = useMemo(
+    () => ({
+      mode,
+      status,
+      isPostGameReview,
+      localHintsEnabled,
+    }),
+    [mode, status, isPostGameReview, localHintsEnabled],
+  );
+
+  // HARD FAIR-PLAY GATES: Strictly false during any active Friend match
+  const hintsPermitted = isHintAllowed(policyContext);
+  const evalPermitted = isEvalBarAllowed(policyContext);
+  const analysisPermitted = isMoveAnalysisAllowed(policyContext);
+
+  // Current displayed FEN (supports stepping through move history during post-game review)
+  const displayedFen = useMemo(() => {
+    if (reviewPly === null) return fen;
+    if (reviewPly <= 0) return START_FEN;
+    const entry = moves[reviewPly - 1];
+    return entry ? entry.fenAfter : fen;
+  }, [fen, moves, reviewPly]);
+
+  const displayedLastMove = useMemo(() => {
+    if (reviewPly === null) return lastMove;
+    if (reviewPly <= 0) return null;
+    const entry = moves[reviewPly - 1];
+    return entry ? { from: entry.from, to: entry.to } : null;
+  }, [lastMove, moves, reviewPly]);
+
+  const liveChess = useMemo(() => new Chess(displayedFen), [displayedFen]);
+  const captured = useMemo(() => getCapturedMaterial(displayedFen), [displayedFen]);
+
+  // Keep audio preference synced
+  useEffect(() => {
+    setSoundEnabled(soundOn);
+  }, [soundOn]);
+
+  // Immediately clear any engine hints/analysis whenever fair-play forbids them
+  useEffect(() => {
+    if (!hintsPermitted) {
+      setHintSuggestion(null);
+      setShowBestMove(false);
+    }
+    if (!analysisPermitted) {
+      setLastAnalysis(null);
+    }
+  }, [hintsPermitted, analysisPermitted]);
+
+  const triggerSoundForMove = useCallback((san: string, capturedPiece?: string, isGameOver = false) => {
+    if (isGameOver) {
+      playGameEndSound();
+    } else if (san.includes('+')) {
+      playCheckSound();
+    } else if (san.startsWith('O-O')) {
+      playCastleSound();
+    } else if (capturedPiece) {
+      playCaptureSound();
+    } else {
+      playMoveSound();
+    }
+  }, []);
+
+  // Apply authoritative room state received from WebSocket server
+  const prevMovesLenRef = useRef(0);
+  const prevStatusRef = useRef<GameStatus>('setup');
+
+  const applyRoomState = useCallback(
+    (room: PublicRoomState) => {
+      setRoomState(room);
+      setStatus(room.status);
+      setFen(room.fen);
+      setMoves(room.moves);
+      setLastMove(room.lastMove);
+      setResult(room.result);
+      setClocksMs(room.clocksMs);
+      setTimeControl(room.timeControl);
+
+      if (room.moves.length > prevMovesLenRef.current) {
+        const latest = room.moves[room.moves.length - 1];
+        triggerSoundForMove(latest.san, latest.captured, room.status === 'ended');
+      } else if (prevStatusRef.current === 'active' && room.status === 'ended') {
+        playGameEndSound();
+      }
+
+      if (room.status === 'active' && prevStatusRef.current === 'ended') {
+        // Rematch restarted! Wipe review state & immediately hide hints again
+        setIsPostGameReview(false);
+        setShowEndModal(false);
+        setReviewPly(null);
+        setHintSuggestion(null);
+        setShowBestMove(false);
+        setLastAnalysis(null);
+      }
+
+      if (room.status === 'ended' && prevStatusRef.current !== 'ended') {
+        setShowEndModal(true);
+      }
+
+      prevMovesLenRef.current = room.moves.length;
+      prevStatusRef.current = room.status;
+    },
+    [triggerSoundForMove],
+  );
+
+  // WebSocket connection manager for Friend Multiplayer
+  const closeWebSocket = useCallback(() => {
+    activeRoomCodeRef.current = null;
+    if (reconnectTimerRef.current) {
+      window.clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = null;
+    }
+    if (wsRef.current) {
+      wsRef.current.onclose = null;
+      wsRef.current.close();
+      wsRef.current = null;
+    }
+    setWsConnected(false);
+  }, []);
+
+  const connectToRoomSocket = useCallback(
+    (code: string, token?: string, displayName?: string) => {
+      closeWebSocket();
+      activeRoomCodeRef.current = code;
+
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const wsUrl = `${protocol}//${window.location.host}/ws`;
+      const socket = new WebSocket(wsUrl);
+      wsRef.current = socket;
+
+      socket.onopen = () => {
+        setWsConnected(true);
+        const joinPayload: ClientWsMessage = {
+          type: 'room:join',
+          code,
+          playerToken: token ?? getSavedSeatToken(code),
+          name: displayName,
+        };
+        socket.send(JSON.stringify(joinPayload));
+      };
+
+      socket.onmessage = (event) => {
+        let msg: ServerWsMessage;
+        try {
+          msg = JSON.parse(event.data) as ServerWsMessage;
+        } catch {
+          return;
+        }
+
+        switch (msg.type) {
+          case 'room:joined': {
+            setMyRole(msg.role);
+            if (msg.playerToken) {
+              setMyToken(msg.playerToken);
+              saveSeatToken(msg.room.code, msg.playerToken);
+            }
+            if (msg.role === 'w' || msg.role === 'b') {
+              setPlayerColor(msg.role);
+              setOrientation(msg.role);
+            }
+            applyRoomState(msg.room);
+            break;
+          }
+          case 'room:state': {
+            applyRoomState(msg.room);
+            break;
+          }
+          case 'clock:sync': {
+            setClocksMs(msg.clocksMs);
+            break;
+          }
+          case 'move:rejected': {
+            setFen(msg.fen);
+            showToast(msg.reason);
+            break;
+          }
+          case 'hint:blocked': {
+            setHintSuggestion(null);
+            setShowBestMove(false);
+            showToast(msg.message);
+            break;
+          }
+          case 'error': {
+            setSetupError(msg.message);
+            showToast(msg.message);
+            break;
+          }
+        }
+      };
+
+      socket.onclose = () => {
+        setWsConnected(false);
+        // Auto-reconnect seamlessly if user is still in this room
+        if (activeRoomCodeRef.current === code) {
+          reconnectTimerRef.current = window.setTimeout(() => {
+            connectToRoomSocket(code, getSavedSeatToken(code), displayName);
+          }, 1800);
+        }
+      };
+    },
+    [applyRoomState, closeWebSocket, showToast],
+  );
+
+  // Clean up WebSocket on unmount
+  useEffect(() => {
+    return () => {
+      closeWebSocket();
+    };
+  }, [closeWebSocket]);
+
+  // Update URL room param when inside Friend lobby/match for easy refresh/reconnect
+  useEffect(() => {
+    if (mode === 'friend' && roomState?.code) {
+      const url = new URL(window.location.href);
+      if (url.searchParams.get('room') !== roomState.code) {
+        url.searchParams.set('room', roomState.code);
+        window.history.replaceState({}, '', url.toString());
+      }
+    }
+  }, [mode, roomState?.code]);
+
+  // Local clock timer for Computer and Pass-and-Play modes
+  useEffect(() => {
+    if (mode === 'friend' || status !== 'active' || !clocksMs || reviewPly !== null) return;
+    const chess = new Chess(fen);
+    const turn = chess.turn() as PlayerColor;
+    const id = window.setInterval(() => {
+      setClocksMs((prev) => {
+        if (!prev) return prev;
+        const nextVal = Math.max(0, prev[turn] - 250);
+        if (nextVal <= 0) {
+          setStatus('ended');
+          setResult({ winner: turn === 'w' ? 'b' : 'w', reason: 'timeout' });
+          setShowEndModal(true);
+          playGameEndSound();
+        }
+        return { ...prev, [turn]: nextVal };
+      });
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [mode, status, fen, clocksMs !== null, reviewPly]);
+
+  // Computer mode: trigger embedded AI engine move automatically on its turn
+  useEffect(() => {
+    if (mode !== 'computer' || status !== 'active' || reviewPly !== null) return;
+    const chess = new Chess(fen);
+    if (chess.isGameOver()) return;
+    if (chess.turn() === playerColor) return;
+
+    setEngineThinking(true);
+    const timer = window.setTimeout(() => {
+      const best = computeEngineBestMove(fen, difficulty, 750);
+      setEngineThinking(false);
+      if (!best) return;
+
+      const updated = new Chess(fen);
+      const executed = updated.move({
+        from: best.from,
+        to: best.to,
+        promotion: best.promotion,
+      });
+      if (!executed) return;
+
+      const record: MoveRecord = {
+        ply: moves.length + 1,
+        san: executed.san,
+        from: executed.from,
+        to: executed.to,
+        color: executed.color as PlayerColor,
+        fenAfter: updated.fen(),
+        promotion: executed.promotion as PromotionPiece | undefined,
+        captured: executed.captured,
+      };
+
+      setFen(updated.fen());
+      setMoves((prev) => [...prev, record]);
+      setLastMove({ from: executed.from, to: executed.to });
+      if (clocksMs && timeControl.incrementSeconds > 0) {
+        const mover = executed.color as PlayerColor;
+        setClocksMs((prev) =>
+          prev ? { ...prev, [mover]: prev[mover] + timeControl.incrementSeconds * 1000 } : prev,
+        );
+      }
+
+      const endRes = resolveResultFromChess(updated);
+      triggerSoundForMove(executed.san, executed.captured, Boolean(endRes));
+      if (endRes) {
+        setStatus('ended');
+        setResult(endRes);
+        setShowEndModal(true);
+      }
+    }, 480);
+
+    return () => {
+      window.clearTimeout(timer);
+      setEngineThinking(false);
+    };
+  }, [mode, status, fen, playerColor, difficulty, reviewPly, moves.length, timeControl.incrementSeconds, triggerSoundForMove]);
+
+  // Guarded Evaluation Bar & Best Move Hint calculation (never executes during active Friend match!)
+  useEffect(() => {
+    if (!evalPermitted || status === 'setup' || status === 'waiting') {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      const chess = new Chess(displayedFen);
+      const rawEval = evaluatePosition(chess);
+      const mate = Math.abs(rawEval) >= 90000 ? (rawEval > 0 ? 1 : -1) : null;
+      setEvalScore({ scoreCp: rawEval, mateIn: mate });
+
+      if (hintsPermitted && (showBestMove || isPostGameReview)) {
+        try {
+          const hint = requestGuardedHint(displayedFen, policyContext, 'advanced');
+          setHintSuggestion(hint);
+          if (hint) {
+            setEvalScore({ scoreCp: hint.scoreCp, mateIn: hint.mateIn });
+          }
+        } catch {
+          setHintSuggestion(null);
+        }
+      } else {
+        setHintSuggestion(null);
+      }
+    }, 120);
+
+    return () => window.clearTimeout(timer);
+  }, [displayedFen, evalPermitted, hintsPermitted, showBestMove, isPostGameReview, status, policyContext]);
+
+  // Attempt a move (works identically for drag, tap, and Android TV D-pad)
+  const handleAttemptMove = useCallback(
+    (from: string, to: string, promotion?: PromotionPiece) => {
+      if (reviewPly !== null) {
+        showToast('Jump to the latest move to continue playing.');
+        return;
+      }
+      if (status !== 'active') return;
+
+      if (mode === 'friend') {
+        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN || !roomState || !myToken) {
+          showToast('Reconnecting to server…');
+          return;
+        }
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'move:submit',
+            code: roomState.code,
+            playerToken: myToken,
+            from,
+            to,
+            promotion,
+          } satisfies ClientWsMessage),
+        );
+        return;
+      }
+
+      const fenBefore = fen;
+      const chess = new Chess(fenBefore);
+      let executed;
+      try {
+        executed = chess.move({ from, to, promotion });
+      } catch {
+        executed = null;
+      }
+      if (!executed) return;
+
+      const fenAfter = chess.fen();
+      const moverColor = executed.color as PlayerColor;
+      const record: MoveRecord = {
+        ply: moves.length + 1,
+        san: executed.san,
+        from: executed.from,
+        to: executed.to,
+        color: moverColor,
+        fenAfter,
+        promotion: executed.promotion as PromotionPiece | undefined,
+        captured: executed.captured,
+      };
+
+      setFen(fenAfter);
+      setMoves((prev) => [...prev, record]);
+      setLastMove({ from: executed.from, to: executed.to });
+      setHintSuggestion(null);
+      setSelectedSquare(null);
+
+      if (clocksMs && timeControl.incrementSeconds > 0) {
+        setClocksMs((prev) =>
+          prev ? { ...prev, [moverColor]: prev[moverColor] + timeControl.incrementSeconds * 1000 } : prev,
+        );
+      }
+
+      if (mode === 'local' && flipLocalEachTurn) {
+        setOrientation(chess.turn() as PlayerColor);
+      }
+
+      const endRes = resolveResultFromChess(chess);
+      triggerSoundForMove(executed.san, executed.captured, Boolean(endRes));
+      if (endRes) {
+        setStatus('ended');
+        setResult(endRes);
+        setShowEndModal(true);
+      }
+
+      // Compute guarded Last-Move Analysis ONLY if permitted (never in active Friend matches)
+      if (mode === 'computer' && analyzeLastEnabled && analysisPermitted) {
+        window.setTimeout(() => {
+          try {
+            const analysis = analyzeLastMoveGuarded(
+              fenBefore,
+              fenAfter,
+              executed.from,
+              executed.to,
+              executed.san,
+              moverColor,
+              policyContext,
+            );
+            setLastAnalysis(analysis);
+          } catch {
+            setLastAnalysis(null);
+          }
+        }, 60);
+      }
+    },
+    [
+      mode,
+      status,
+      fen,
+      moves.length,
+      reviewPly,
+      roomState,
+      myToken,
+      clocksMs,
+      timeControl.incrementSeconds,
+      flipLocalEachTurn,
+      analyzeLastEnabled,
+      analysisPermitted,
+      policyContext,
+      triggerSoundForMove,
+      showToast,
+    ],
+  );
+
+  // Android TV D-pad & Keyboard Remote Navigation
+  useEffect(() => {
+    if (!isTvMode || showBlueprint || showApkSlides || showEndModal) return;
+    if (status !== 'active' && !(status === 'ended' && isPostGameReview)) return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === 'INPUT' || target.tagName === 'SELECT' || target.tagName === 'TEXTAREA')) {
+        return;
+      }
+
+      const flipped = orientation === 'b';
+      const fileIdx = focusedSquare.charCodeAt(0) - 97;
+      const rankNum = Number(focusedSquare[1]); // 1..8
+
+      const moveCursor = (df: number, dr: number) => {
+        const nextFile = Math.max(0, Math.min(7, fileIdx + (flipped ? -df : df)));
+        const nextRank = Math.max(1, Math.min(8, rankNum + (flipped ? -dr : dr)));
+        const sq = `${FILES[nextFile]}${nextRank}`;
+        if (sq !== focusedSquare) {
+          setFocusedSquare(sq);
+          playFocusTickSound();
+        }
+      };
+
+      switch (e.key) {
+        case 'ArrowUp':
+          e.preventDefault();
+          moveCursor(0, 1);
+          break;
+        case 'ArrowDown':
+          e.preventDefault();
+          moveCursor(0, -1);
+          break;
+        case 'ArrowLeft':
+          e.preventDefault();
+          moveCursor(-1, 0);
+          break;
+        case 'ArrowRight':
+          e.preventDefault();
+          moveCursor(1, 0);
+          break;
+        case 'Enter':
+        case ' ': {
+          if (status !== 'active' || reviewPly !== null) return;
+          e.preventDefault();
+          const chess = new Chess(fen);
+          const piece = chess.get(focusedSquare as Square);
+
+          if (!selectedSquare) {
+            if (piece) {
+              const canPick =
+                mode === 'local'
+                  ? piece.color === chess.turn()
+                  : piece.color === playerColor && chess.turn() === playerColor;
+              if (canPick) {
+                setSelectedSquare(focusedSquare);
+                playFocusTickSound();
+              }
+            }
+          } else if (selectedSquare === focusedSquare) {
+            setSelectedSquare(null);
+          } else {
+            const legalMoves = chess.moves({ square: selectedSquare as Square, verbose: true });
+            const matched = legalMoves.filter((m) => m.to === focusedSquare);
+            if (matched.length > 0) {
+              const promo: PromotionPiece | undefined = matched.some((m) => Boolean(m.promotion))
+                ? 'q'
+                : undefined;
+              handleAttemptMove(selectedSquare, focusedSquare, promo);
+              setSelectedSquare(null);
+            } else if (piece && piece.color === chess.turn()) {
+              setSelectedSquare(focusedSquare);
+            } else {
+              setSelectedSquare(null);
+            }
+          }
+          break;
+        }
+        case 'Escape':
+        case 'Backspace':
+          if (selectedSquare) {
+            e.preventDefault();
+            setSelectedSquare(null);
+          }
+          break;
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [
+    isTvMode,
+    showBlueprint,
+    showApkSlides,
+    showEndModal,
+    status,
+    isPostGameReview,
+    orientation,
+    focusedSquare,
+    selectedSquare,
+    fen,
+    mode,
+    playerColor,
+    reviewPly,
+    handleAttemptMove,
+  ]);
+
+  // Setup Actions
+  const startComputerGame = (opts: {
+    difficulty: DifficultyLevel;
+    side: PlayerColor | 'random';
+    timeControl: TimeControlOption;
+  }) => {
+    closeWebSocket();
+    const chosenSide: PlayerColor =
+      opts.side === 'random' ? (Math.random() < 0.5 ? 'w' : 'b') : opts.side;
+    setMode('computer');
+    setDifficulty(opts.difficulty);
+    setPlayerColor(chosenSide);
+    setOrientation(chosenSide);
+    setTimeControl(opts.timeControl);
+    setClocksMs(
+      opts.timeControl.initialSeconds
+        ? { w: opts.timeControl.initialSeconds * 1000, b: opts.timeControl.initialSeconds * 1000 }
+        : null,
+    );
+    setFen(START_FEN);
+    setMoves([]);
+    setLastMove(null);
+    setResult(null);
+    setReviewPly(null);
+    setIsPostGameReview(false);
+    setShowEndModal(false);
+    setHintSuggestion(null);
+    setLastAnalysis(null);
+    setShowBestMove(false);
+    setRoomState(null);
+    setStatus('active');
+    setFocusedSquare(chosenSide === 'w' ? 'e2' : 'e7');
+  };
+
+  const startLocalGame = (opts: { timeControl: TimeControlOption; flipEachTurn: boolean }) => {
+    closeWebSocket();
+    setMode('local');
+    setPlayerColor('w');
+    setOrientation('w');
+    setFlipLocalEachTurn(opts.flipEachTurn);
+    setTimeControl(opts.timeControl);
+    setClocksMs(
+      opts.timeControl.initialSeconds
+        ? { w: opts.timeControl.initialSeconds * 1000, b: opts.timeControl.initialSeconds * 1000 }
+        : null,
+    );
+    setFen(START_FEN);
+    setMoves([]);
+    setLastMove(null);
+    setResult(null);
+    setReviewPly(null);
+    setIsPostGameReview(false);
+    setShowEndModal(false);
+    setHintSuggestion(null);
+    setLastAnalysis(null);
+    setShowBestMove(false);
+    setRoomState(null);
+    setStatus('active');
+    setFocusedSquare('e2');
+  };
+
+  const createFriendRoom = async (opts: {
+    hostColor: PlayerColor | 'random';
+    timeControl: TimeControlOption;
+    hostName: string;
+  }) => {
+    setSetupBusy(true);
+    setSetupError(null);
+    try {
+      const res = await fetch('/api/rooms', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          timeControlId: opts.timeControl.id,
+          hostColor: opts.hostColor,
+          hostName: opts.hostName,
+        }),
+      });
+      if (!res.ok) {
+        throw new Error('Could not create room.');
+      }
+      const data = (await res.json()) as {
+        room: PublicRoomState;
+        role: PlayerColor;
+        playerToken: string;
+      };
+      saveSeatToken(data.room.code, data.playerToken);
+      setMode('friend');
+      setMyRole(data.role);
+      setMyToken(data.playerToken);
+      setPlayerColor(data.role);
+      setOrientation(data.role);
+      setIsPostGameReview(false);
+      setShowBestMove(false);
+      setHintSuggestion(null);
+      setLastAnalysis(null);
+      setReviewPly(null);
+      setShowEndModal(false);
+      prevMovesLenRef.current = 0;
+      prevStatusRef.current = data.room.status;
+      applyRoomState(data.room);
+      connectToRoomSocket(data.room.code, data.playerToken, opts.hostName);
+    } catch (err) {
+      setSetupError(err instanceof Error ? err.message : 'Unable to create room.');
+    } finally {
+      setSetupBusy(false);
+    }
+  };
+
+  const joinFriendRoom = async (rawCode: string, name: string) => {
+    const code = rawCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
+    setSetupBusy(true);
+    setSetupError(null);
+    try {
+      const res = await fetch(`/api/rooms/${code}`);
+      if (!res.ok) {
+        setSetupError(`Room ${code} was not found.`);
+        setSetupBusy(false);
+        return;
+      }
+      setMode('friend');
+      setIsPostGameReview(false);
+      setShowBestMove(false);
+      setHintSuggestion(null);
+      setLastAnalysis(null);
+      setReviewPly(null);
+      setShowEndModal(false);
+      prevMovesLenRef.current = 0;
+      prevStatusRef.current = 'waiting';
+      connectToRoomSocket(code, getSavedSeatToken(code), name);
+    } catch {
+      setSetupError('Unable to reach multiplayer server.');
+    } finally {
+      setSetupBusy(false);
+    }
+  };
+
+  const returnToLobby = () => {
+    closeWebSocket();
+    setStatus('setup');
+    setIsPostGameReview(false);
+    setShowEndModal(false);
+    setReviewPly(null);
+    setHintSuggestion(null);
+    setLastAnalysis(null);
+    setShowBestMove(false);
+    setRoomState(null);
+    const url = new URL(window.location.href);
+    url.searchParams.delete('room');
+    window.history.replaceState({}, '', url.toString());
+  };
+
+  const handleUndo = () => {
+    if (mode !== 'computer' || status !== 'active' || moves.length === 0) return;
+    const stepsBack = liveChess.turn() === playerColor && moves.length >= 2 ? 2 : 1;
+    const nextMoves = moves.slice(0, Math.max(0, moves.length - stepsBack));
+    const targetFen = nextMoves.length > 0 ? nextMoves[nextMoves.length - 1].fenAfter : START_FEN;
+    const targetLast =
+      nextMoves.length > 0
+        ? { from: nextMoves[nextMoves.length - 1].from, to: nextMoves[nextMoves.length - 1].to }
+        : null;
+    setMoves(nextMoves);
+    setFen(targetFen);
+    setLastMove(targetLast);
+    setHintSuggestion(null);
+    setLastAnalysis(null);
+    setSelectedSquare(null);
+  };
+
+  const handleResign = () => {
+    if (status !== 'active') return;
+    if (mode === 'friend') {
+      if (wsRef.current?.readyState === WebSocket.OPEN && roomState && myToken) {
+        wsRef.current.send(
+          JSON.stringify({ type: 'game:resign', code: roomState.code, playerToken: myToken }),
+        );
+      }
+      return;
+    }
+    const loser = mode === 'computer' ? playerColor : (liveChess.turn() as PlayerColor);
+    setStatus('ended');
+    setResult({ winner: loser === 'w' ? 'b' : 'w', reason: 'resignation' });
+    setShowEndModal(true);
+    playGameEndSound();
+  };
+
+  const handleDrawOfferOrAccept = (accept?: boolean) => {
+    if (mode !== 'friend' || !wsRef.current || !roomState || !myToken) return;
+    if (roomState.drawOfferBy && roomState.drawOfferBy !== myRole) {
+      wsRef.current.send(
+        JSON.stringify({
+          type: 'draw:respond',
+          code: roomState.code,
+          playerToken: myToken,
+          accept: accept ?? true,
+        }),
+      );
+    } else {
+      wsRef.current.send(
+        JSON.stringify({ type: 'draw:offer', code: roomState.code, playerToken: myToken }),
+      );
+      showToast('Draw offer sent.');
+    }
+  };
+
+  const handleRematch = () => {
+    if (mode === 'friend') {
+      if (wsRef.current?.readyState === WebSocket.OPEN && roomState && myToken) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'rematch:vote',
+            code: roomState.code,
+            playerToken: myToken,
+            accept: true,
+          }),
+        );
+      }
+      return;
+    }
+    if (mode === 'computer') {
+      startComputerGame({ difficulty, side: playerColor === 'w' ? 'b' : 'w', timeControl });
+    } else {
+      startLocalGame({ timeControl, flipEachTurn: flipLocalEachTurn });
+    }
+  };
+
+  const allowedBoardControl: PlayerColor | 'both' | 'none' = useMemo(() => {
+    if (status !== 'active' || reviewPly !== null) return 'none';
+    if (mode === 'local') return 'both';
+    if (mode === 'friend') return myRole === 'spectator' ? 'none' : myRole;
+    return playerColor;
+  }, [status, reviewPly, mode, myRole, playerColor]);
+
+  // Paired move rows for clean SAN notation table
+  const movePairs = useMemo(() => {
+    const rows: Array<{ num: number; white?: MoveRecord; black?: MoveRecord }> = [];
+    for (let i = 0; i < moves.length; i += 2) {
+      rows.push({
+        num: Math.floor(i / 2) + 1,
+        white: moves[i],
+        black: moves[i + 1],
+      });
+    }
+    return rows;
+  }, [moves]);
+
+  const topColor: PlayerColor = orientation === 'w' ? 'b' : 'w';
+  const bottomColor: PlayerColor = orientation;
+
+  const getPlayerLabel = (color: PlayerColor) => {
+    if (mode === 'friend' && roomState) {
+      const slot = roomState.players[color];
+      return slot?.name || (color === 'w' ? 'White' : 'Black');
+    }
+    if (mode === 'computer') {
+      return color === playerColor ? 'You' : `Engine · ${DIFFICULTY_META[difficulty].label}`;
+    }
+    return color === 'w' ? 'White' : 'Black';
+  };
+
+  const getCapturedFor = (color: PlayerColor) =>
+    color === 'w' ? captured.capturedByWhite : captured.capturedByBlack;
+
+  const getAdvantageFor = (color: PlayerColor) => {
+    const adv = color === 'w' ? captured.materialDiff : -captured.materialDiff;
+    return adv > 0 ? `+${adv}` : '';
+  };
+
+  const cycleTheme = () => {
+    const idx = BOARD_THEMES.indexOf(boardTheme);
+    setBoardTheme(BOARD_THEMES[(idx + 1) % BOARD_THEMES.length]);
+  };
+
+  const incomingDrawOffer =
+    mode === 'friend' && roomState?.drawOfferBy && roomState.drawOfferBy !== myRole;
+
+  const rematchStatus =
+    mode === 'friend' && roomState && (myRole === 'w' || myRole === 'b')
+      ? {
+          myVote: roomState.rematchVotes[myRole],
+          opponentVote: roomState.rematchVotes[myRole === 'w' ? 'b' : 'w'],
+        }
+      : null;
+
+  return (
+    <div className={`min-h-screen flex flex-col bg-[#14171B] text-[#F1ECE2] ${isTvMode ? 'tv-overscan' : ''}`}>
+      {/* Clean 3-Zone Top Bar */}
+      <header className="w-full border-b border-white/8 bg-[#14171B]/95 backdrop-blur-sm sticky top-0 z-30 pt-safe">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
+          <button
+            type="button"
+            onClick={returnToLobby}
+            className="font-display text-lg sm:text-xl font-semibold tracking-tight text-[#F1ECE2] whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F0C451] rounded"
+          >
+            Crownline
+          </button>
+
+          <nav className="flex items-center gap-5 sm:gap-7 text-xs sm:text-sm font-medium text-[#9AA0A6]">
+            <button
+              type="button"
+              onClick={() => {
+                if (status !== 'setup') returnToLobby();
+              }}
+              className={`hover:text-[#F1ECE2] transition-colors whitespace-nowrap shrink-0 ${
+                status === 'setup' ? 'text-[#F1ECE2]' : ''
+              }`}
+            >
+              Play
+            </button>
+            <button
+              type="button"
+              onClick={() => setIsTvMode((v) => !v)}
+              className={`hover:text-[#F1ECE2] transition-colors whitespace-nowrap shrink-0 ${
+                isTvMode ? 'text-[#F0C451]' : ''
+              }`}
+            >
+              TV Mode
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowApkSlides(true)}
+              className="hover:text-[#F1ECE2] transition-colors whitespace-nowrap shrink-0"
+            >
+              APK Guide
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowBlueprint(true)}
+              className="hover:text-[#F1ECE2] transition-colors whitespace-nowrap shrink-0"
+            >
+              Flutter Kit
+            </button>
+          </nav>
+
+          <button
+            type="button"
+            onClick={returnToLobby}
+            className="px-4 py-2 rounded-lg bg-[#D4A34A] hover:bg-[#DFB25E] text-[#14171B] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#F0C451]"
+          >
+            New Game
+          </button>
+        </div>
+      </header>
+
+      {/* Main Content */}
+      <main className="flex-1 flex flex-col">
+        {status === 'setup' && (
+          <GameSetupView
+            isTvMode={isTvMode}
+            initialJoinCode={initialRoomParam}
+            onStartComputer={startComputerGame}
+            onCreateFriendRoom={createFriendRoom}
+            onJoinFriendRoom={joinFriendRoom}
+            onStartLocal={startLocalGame}
+            busy={setupBusy}
+            errorMessage={setupError}
+          />
+        )}
+
+        {status === 'waiting' && roomState && (
+          <MultiplayerLobby
+            roomCode={roomState.code}
+            hostColor={myRole === 'b' ? 'b' : 'w'}
+            isTvMode={isTvMode}
+            onCancel={returnToLobby}
+          />
+        )}
+
+        {(status === 'active' || status === 'ended') && (
+          <div className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6 pb-safe">
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-8 items-start">
+              {/* Left / Center: Eval Bar + Board + Player Strips */}
+              <div className="lg:col-span-8 flex flex-col items-center">
+                <div className="w-full max-w-[680px] flex flex-col gap-2.5">
+                  {/* Top Player Strip */}
+                  <div className="flex items-center justify-between gap-3 px-1">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="font-semibold text-sm sm:text-base text-[#F1ECE2] truncate">
+                        {getPlayerLabel(topColor)}
+                      </span>
+                      {mode === 'friend' && roomState && (
+                        <span className="text-[11px] text-[#9AA0A6] shrink-0">
+                          {roomState.players[topColor]?.connected ? 'Connected' : 'Reconnecting'}
+                        </span>
+                      )}
+                      {mode === 'computer' && engineThinking && topColor !== playerColor && (
+                        <span className="text-xs text-[#D4A34A] shrink-0">Thinking…</span>
+                      )}
+                      <div className="hidden sm:flex items-center -space-x-1 ml-1">
+                        {getCapturedFor(topColor).slice(0, 8).map((p, idx) => (
+                          <ChessPiece
+                            key={`${p}-${idx}`}
+                            type={p}
+                            color={topColor === 'w' ? 'b' : 'w'}
+                            className="w-4 h-4 opacity-85"
+                          />
+                        ))}
+                        {getAdvantageFor(topColor) && (
+                          <span className="text-xs font-mono-tabular text-[#9AA0A6] pl-2">
+                            {getAdvantageFor(topColor)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {clocksMs && (
+                      <div
+                        className={`font-mono-tabular font-semibold px-3 py-1.5 rounded-lg text-sm sm:text-base min-w-[74px] text-center transition-colors ${
+                          liveChess.turn() === topColor && status === 'active'
+                            ? 'bg-[#F1ECE2] text-[#14171B]'
+                            : 'bg-[#1B1F25] text-[#9AA0A6] border border-white/8'
+                        }`}
+                      >
+                        {formatClock(clocksMs[topColor])}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Board + Optional Eval Bar (Strictly hidden in active Friend matches) */}
+                  <div className="flex items-stretch gap-2.5 sm:gap-3 w-full">
+                    {evalPermitted && showEvalBar && (
+                      <EvalBar
+                        scoreCp={evalScore.scoreCp}
+                        mateIn={evalScore.mateIn}
+                        flipped={orientation === 'b'}
+                      />
+                    )}
+                    <div className="flex-1 min-w-0">
+                      <Board
+                        fen={displayedFen}
+                        orientation={orientation}
+                        theme={boardTheme}
+                        lastMove={displayedLastMove}
+                        interactive={status === 'active' && reviewPly === null}
+                        allowedColor={allowedBoardControl}
+                        hintArrow={hintsPermitted ? hintSuggestion : null}
+                        focusedSquare={isTvMode ? focusedSquare : null}
+                        isTvMode={isTvMode}
+                        onAttemptMove={handleAttemptMove}
+                        onSquareFocus={setFocusedSquare}
+                        externalSelected={selectedSquare}
+                        onSelectChange={setSelectedSquare}
+                      />
+                    </div>
+                  </div>
+
+                  {/* Bottom Player Strip */}
+                  <div className="flex items-center justify-between gap-3 px-1">
+                    <div className="flex items-center gap-2.5 min-w-0">
+                      <span className="font-semibold text-sm sm:text-base text-[#F1ECE2] truncate">
+                        {getPlayerLabel(bottomColor)}
+                      </span>
+                      {liveChess.turn() === bottomColor && status === 'active' && (
+                        <span className="text-xs text-[#D4A34A] shrink-0">Your turn</span>
+                      )}
+                      <div className="hidden sm:flex items-center -space-x-1 ml-1">
+                        {getCapturedFor(bottomColor).slice(0, 8).map((p, idx) => (
+                          <ChessPiece
+                            key={`${p}-${idx}`}
+                            type={p}
+                            color={bottomColor === 'w' ? 'b' : 'w'}
+                            className="w-4 h-4 opacity-85"
+                          />
+                        ))}
+                        {getAdvantageFor(bottomColor) && (
+                          <span className="text-xs font-mono-tabular text-[#9AA0A6] pl-2">
+                            {getAdvantageFor(bottomColor)}
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {clocksMs && (
+                      <div
+                        className={`font-mono-tabular font-semibold px-3 py-1.5 rounded-lg text-sm sm:text-base min-w-[74px] text-center transition-colors ${
+                          liveChess.turn() === bottomColor && status === 'active'
+                            ? 'bg-[#F1ECE2] text-[#14171B]'
+                            : 'bg-[#1B1F25] text-[#9AA0A6] border border-white/8'
+                        }`}
+                      >
+                        {formatClock(clocksMs[bottomColor])}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Incoming Draw Offer Bar (Multiplayer) */}
+                  {incomingDrawOffer && (
+                    <div className="mt-1 flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[#22272E] border border-[#D4A34A]/50">
+                      <span className="text-sm text-[#F1ECE2]">Opponent offered a draw</span>
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => handleDrawOfferOrAccept(true)}
+                          className="px-3.5 py-1.5 rounded-lg bg-[#D4A34A] text-[#14171B] text-xs font-semibold"
+                        >
+                          Accept
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleDrawOfferOrAccept(false)}
+                          className="px-3.5 py-1.5 rounded-lg bg-white/10 text-[#F1ECE2] text-xs font-medium"
+                        >
+                          Decline
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Quick Board Utility Row */}
+                  <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
+                        title="Flip board"
+                        aria-label="Flip board"
+                        className="min-h-[40px] px-3 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-xs text-[#C5C0B6] flex items-center gap-1.5 transition-colors"
+                      >
+                        <FlipVertical2 className="w-4 h-4" />
+                        <span>Flip</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={cycleTheme}
+                        title="Change board theme"
+                        aria-label="Change board theme"
+                        className="min-h-[40px] px-3 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-xs text-[#C5C0B6] flex items-center gap-1.5 capitalize transition-colors"
+                      >
+                        <Palette className="w-4 h-4" />
+                        <span>{boardTheme}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setSoundOn((s) => !s)}
+                        aria-label={soundOn ? 'Mute sound' : 'Enable sound'}
+                        className="min-h-[40px] w-10 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-[#C5C0B6] flex items-center justify-center transition-colors"
+                      >
+                        {soundOn ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
+                      </button>
+                    </div>
+
+                    {status === 'active' && (
+                      <div className="flex items-center gap-1.5">
+                        {mode === 'computer' && (
+                          <button
+                            type="button"
+                            onClick={handleUndo}
+                            disabled={moves.length === 0}
+                            className="min-h-[40px] px-3 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] disabled:opacity-40 border border-white/8 text-xs text-[#C5C0B6] flex items-center gap-1.5 transition-colors"
+                          >
+                            <Undo2 className="w-4 h-4" />
+                            <span>Undo</span>
+                          </button>
+                        )}
+                        {mode === 'friend' && myRole !== 'spectator' && (
+                          <button
+                            type="button"
+                            onClick={() => handleDrawOfferOrAccept()}
+                            className="min-h-[40px] px-3 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-xs text-[#C5C0B6] flex items-center gap-1.5 transition-colors"
+                          >
+                            <Handshake className="w-4 h-4" />
+                            <span>Draw</span>
+                          </button>
+                        )}
+                        {myRole !== 'spectator' && (
+                          <button
+                            type="button"
+                            onClick={handleResign}
+                            className="min-h-[40px] px-3 rounded-lg bg-[#1B1F25] hover:bg-[#3A2224] border border-white/8 text-xs text-[#E5989B] flex items-center gap-1.5 transition-colors"
+                          >
+                            <Flag className="w-4 h-4" />
+                            <span>Resign</span>
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Right Column: Mode Info, Fair-Play / Coach Panel & SAN Move History */}
+              <div className="lg:col-span-4 flex flex-col gap-4 w-full">
+                {/* Fair-Play Shield Banner (Active Friend Match) — strictly NO hints or eval */}
+                {mode === 'friend' && status === 'active' && (
+                  <div className="rounded-xl bg-[#1B1F25] border border-white/10 p-4 flex items-start gap-3">
+                    <ShieldCheck className="w-5 h-5 text-[#D4A34A] shrink-0 mt-0.5" />
+                    <div>
+                      <div className="text-sm font-semibold text-[#F1ECE2]">
+                        Fair Play · Room {roomState?.code}
+                      </div>
+                      <p className="text-xs text-[#9AA0A6] mt-1 leading-relaxed">
+                        Engine hints, best-move arrows, and evaluation bars are completely disabled on both clients until this match ends.
+                      </p>
+                      <div className="mt-2 text-[11px] font-mono-tabular text-[#9AA0A6]">
+                        {wsConnected ? 'Live sync active' : 'Reconnecting…'} ·{' '}
+                        {myRole === 'spectator' ? 'Spectating' : `Playing ${myRole === 'w' ? 'White' : 'Black'}`}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {/* Coach Panel (ONLY rendered when allowed by HintPolicyGuard) */}
+                {hintsPermitted && (
+                  <div className="rounded-xl bg-[#1B1F25] border border-white/10 p-4 space-y-3.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <h2 className="text-sm font-semibold text-[#F1ECE2]">
+                        {isPostGameReview ? 'Post-game review' : 'Coach & analysis'}
+                      </h2>
+                      <button
+                        type="button"
+                        onClick={() => setShowEvalBar((v) => !v)}
+                        className="text-xs text-[#9AA0A6] hover:text-[#F1ECE2] transition-colors"
+                      >
+                        Eval bar: {showEvalBar ? 'On' : 'Off'}
+                      </button>
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setShowBestMove((v) => !v)}
+                      className={`w-full h-10 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-2 transition-colors border ${
+                        showBestMove
+                          ? 'bg-[#10B981]/15 border-[#10B981]/50 text-[#6EE7B7]'
+                          : 'bg-[#252B33] hover:bg-[#2F3640] border-white/10 text-[#F1ECE2]'
+                      }`}
+                    >
+                      <Lightbulb className="w-4 h-4" />
+                      <span>{showBestMove ? 'Hide best move' : 'Show best move'}</span>
+                    </button>
+
+                    {showBestMove && hintSuggestion && (
+                      <div className="rounded-lg bg-[#14171B] border border-white/8 p-3 text-xs leading-relaxed">
+                        <div className="flex items-center justify-between mb-1">
+                          <span className="font-mono-tabular font-semibold text-[#6EE7B7]">
+                            Best: {hintSuggestion.san}
+                          </span>
+                          <span className="font-mono-tabular text-[#9AA0A6]">
+                            depth {hintSuggestion.depth}
+                          </span>
+                        </div>
+                        <p className="text-[#CFCAC0]">{hintSuggestion.explanation}</p>
+                        {hintSuggestion.pv.length > 1 && (
+                          <div className="mt-2 pt-2 border-t border-white/6 font-mono-tabular text-[11px] text-[#9AA0A6]">
+                            Line: {hintSuggestion.pv.join(' ')}
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {mode === 'computer' && (
+                      <div className="pt-1 border-t border-white/6 space-y-2">
+                        <button
+                          type="button"
+                          onClick={() => setAnalyzeLastEnabled((v) => !v)}
+                          className="w-full flex items-center justify-between text-xs text-[#9AA0A6] hover:text-[#F1ECE2]"
+                        >
+                          <span>Analyze last move</span>
+                          <span className="font-mono-tabular text-[#D4A34A]">
+                            {analyzeLastEnabled ? 'On' : 'Off'}
+                          </span>
+                        </button>
+
+                        {analyzeLastEnabled && lastAnalysis && (
+                          <div className="rounded-lg bg-[#14171B] border border-white/8 p-3 text-xs">
+                            <div className="flex items-center justify-between mb-1">
+                              <span className="font-mono-tabular font-semibold text-[#F1ECE2]">
+                                {lastAnalysis.playedSan}
+                              </span>
+                              <span
+                                className="font-semibold"
+                                style={{ color: QUALITY_LABELS[lastAnalysis.quality].color }}
+                              >
+                                {QUALITY_LABELS[lastAnalysis.quality].label}
+                              </span>
+                            </div>
+                            <p className="text-[#9AA0A6] leading-relaxed">{lastAnalysis.summary}</p>
+                          </div>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Move History (SAN) */}
+                <div className="rounded-xl bg-[#1B1F25] border border-white/10 overflow-hidden flex flex-col">
+                  <div className="flex items-center justify-between px-4 py-3 border-b border-white/8">
+                    <span className="text-xs font-semibold text-[#C5C0B6]">Moves</span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        aria-label="Previous move"
+                        disabled={moves.length === 0 || (reviewPly !== null && reviewPly <= 0)}
+                        onClick={() => {
+                          setReviewPly((prev) =>
+                            prev === null ? Math.max(0, moves.length - 1) : Math.max(0, prev - 1),
+                          );
+                        }}
+                        className="w-7 h-7 rounded hover:bg-white/8 disabled:opacity-35 flex items-center justify-center text-[#C5C0B6]"
+                      >
+                        <ChevronLeft className="w-4 h-4" />
+                      </button>
+                      <button
+                        type="button"
+                        aria-label="Next move"
+                        disabled={reviewPly === null}
+                        onClick={() => {
+                          setReviewPly((prev) => {
+                            if (prev === null) return null;
+                            return prev + 1 >= moves.length ? null : prev + 1;
+                          });
+                        }}
+                        className="w-7 h-7 rounded hover:bg-white/8 disabled:opacity-35 flex items-center justify-center text-[#C5C0B6]"
+                      >
+                        <ChevronRight className="w-4 h-4" />
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="max-h-[300px] overflow-y-auto px-3 py-2">
+                    {movePairs.length === 0 ? (
+                      <div className="text-xs text-[#6E747C] text-center py-6">
+                        No moves yet
+                      </div>
+                    ) : (
+                      <div className="space-y-0.5 font-mono-tabular text-xs">
+                        {movePairs.map((pair) => (
+                          <div key={pair.num} className="grid grid-cols-[28px_1fr_1fr] items-center gap-1">
+                            <span className="text-[#6E747C] text-right pr-1">{pair.num}.</span>
+                            {pair.white ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReviewPly(
+                                    pair.white!.ply === moves.length ? null : pair.white!.ply,
+                                  )
+                                }
+                                className={`text-left px-2 py-1 rounded transition-colors ${
+                                  (reviewPly === null && pair.white.ply === moves.length) ||
+                                  reviewPly === pair.white.ply
+                                    ? 'bg-[#D4A34A]/22 text-[#F0C451] font-semibold'
+                                    : 'text-[#E2DDD2] hover:bg-white/5'
+                                }`}
+                              >
+                                {pair.white.san}
+                              </button>
+                            ) : (
+                              <span />
+                            )}
+                            {pair.black ? (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setReviewPly(
+                                    pair.black!.ply === moves.length ? null : pair.black!.ply,
+                                  )
+                                }
+                                className={`text-left px-2 py-1 rounded transition-colors ${
+                                  (reviewPly === null && pair.black.ply === moves.length) ||
+                                  reviewPly === pair.black.ply
+                                    ? 'bg-[#D4A34A]/22 text-[#F0C451] font-semibold'
+                                    : 'text-[#E2DDD2] hover:bg-white/5'
+                                }`}
+                              >
+                                {pair.black.san}
+                              </button>
+                            ) : (
+                              <span />
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {status === 'ended' && !showEndModal && (
+                    <div className="border-t border-white/8 p-3 flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleRematch}
+                        className="flex-1 h-9 rounded-lg bg-[#D4A34A] text-[#14171B] text-xs font-semibold flex items-center justify-center gap-1.5"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Rematch</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={returnToLobby}
+                        className="h-9 px-3 rounded-lg bg-white/8 text-[#F1ECE2] text-xs font-medium"
+                      >
+                        Lobby
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                {isTvMode && (
+                  <div className="rounded-xl bg-[#1B1F25] border border-white/8 px-4 py-3 text-xs text-[#9AA0A6] leading-relaxed">
+                    Remote controls: Arrows move focus ring · Enter picks up & moves · Esc cancels selection.
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+      </main>
+
+      {/* Post-Game Modal */}
+      {showEndModal && result && (
+        <PostGameModal
+          mode={mode}
+          winner={result.winner}
+          reason={result.reason}
+          rematchStatus={rematchStatus}
+          onRematch={handleRematch}
+          onReview={() => {
+            setShowEndModal(false);
+            setIsPostGameReview(true);
+            setShowBestMove(true);
+          }}
+          onNewGame={returnToLobby}
+        />
+      )}
+
+      {/* Flutter Blueprint & Deliverables Modal */}
+      {showBlueprint && <FlutterBlueprintModal onClose={() => setShowBlueprint(false)} />}
+
+      {/* Interactive APK Build Guide Slide Deck */}
+      {showApkSlides && (
+        <ApkGuideSlides
+          onClose={() => setShowApkSlides(false)}
+          onOpenFlutterKit={() => setShowBlueprint(true)}
+        />
+      )}
+
+      {/* Offline connectivity indicator */}
+      <OfflineBanner />
+
+      {/* Subtle Transient Toast */}
+      {toast && (
+        <div
+          role="status"
+          className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-[#252B33] border border-white/15 text-xs sm:text-sm text-[#F1ECE2] shadow-2xl animate-subtle-pop whitespace-nowrap"
+        >
+          {toast}
+        </div>
+      )}
+    </div>
+  );
+}

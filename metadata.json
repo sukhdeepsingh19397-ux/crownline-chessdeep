@@ -1,0 +1,6 @@
+{
+  "name": "Crownline Chess",
+  "description": "Cross-platform chess for Android TV, mobile, and iPhone with embedded engine coaching, fair-play room-code multiplayer, and full D-pad navigation.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
