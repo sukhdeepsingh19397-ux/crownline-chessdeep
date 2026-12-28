@@ -54,6 +54,7 @@ import { PostGameModal } from './components/PostGameModal.tsx';
 import { FlutterBlueprintModal } from './components/FlutterBlueprintModal.tsx';
 import { ApkGuideSlides } from './components/ApkGuideSlides.tsx';
 import { OfflineBanner } from './components/PWAInstallButton.tsx';
+import { P2PRoomClient, P2PRoomHost } from './utils/p2pRoom.ts';
 import {
   playCaptureSound,
   playCastleSound,
@@ -195,6 +196,8 @@ export default function App() {
   const [myToken, setMyToken] = useState<string | null>(null);
   const [wsConnected, setWsConnected] = useState(false);
   const wsRef = useRef<WebSocket | null>(null);
+  const p2pHostRef = useRef<P2PRoomHost | null>(null);
+  const p2pClientRef = useRef<P2PRoomClient | null>(null);
   const reconnectTimerRef = useRef<number | null>(null);
   const activeRoomCodeRef = useRef<string | null>(null);
 
@@ -315,7 +318,7 @@ export default function App() {
     [triggerSoundForMove],
   );
 
-  // WebSocket connection manager for Friend Multiplayer
+  // WebSocket & PeerJS Direct Room connection manager for Friend Multiplayer
   const closeWebSocket = useCallback(() => {
     activeRoomCodeRef.current = null;
     if (reconnectTimerRef.current) {
@@ -327,7 +330,76 @@ export default function App() {
       wsRef.current.close();
       wsRef.current = null;
     }
+    if (p2pHostRef.current) {
+      p2pHostRef.current.destroy();
+      p2pHostRef.current = null;
+    }
+    if (p2pClientRef.current) {
+      p2pClientRef.current.destroy();
+      p2pClientRef.current = null;
+    }
     setWsConnected(false);
+  }, []);
+
+  const handleServerMessage = useCallback(
+    (msg: ServerWsMessage) => {
+      switch (msg.type) {
+        case 'room:joined': {
+          setMyRole(msg.role);
+          if (msg.playerToken) {
+            setMyToken(msg.playerToken);
+            saveSeatToken(msg.room.code, msg.playerToken);
+          }
+          if (msg.role === 'w' || msg.role === 'b') {
+            setPlayerColor(msg.role);
+            setOrientation(msg.role);
+          }
+          applyRoomState(msg.room);
+          break;
+        }
+        case 'room:state': {
+          applyRoomState(msg.room);
+          break;
+        }
+        case 'clock:sync': {
+          setClocksMs(msg.clocksMs);
+          break;
+        }
+        case 'move:rejected': {
+          setFen(msg.fen);
+          showToast(msg.reason);
+          break;
+        }
+        case 'hint:blocked': {
+          setHintSuggestion(null);
+          setShowBestMove(false);
+          showToast(msg.message);
+          break;
+        }
+        case 'error': {
+          setSetupError(msg.message);
+          showToast(msg.message);
+          break;
+        }
+      }
+    },
+    [applyRoomState, showToast],
+  );
+
+  const sendRoomMessage = useCallback((msg: ClientWsMessage): boolean => {
+    if (p2pHostRef.current) {
+      p2pHostRef.current.handleLocalHostMessage(msg);
+      return true;
+    }
+    if (p2pClientRef.current) {
+      p2pClientRef.current.send(msg);
+      return true;
+    }
+    if (wsRef.current?.readyState === WebSocket.OPEN) {
+      wsRef.current.send(JSON.stringify(msg));
+      return true;
+    }
+    return false;
   }, []);
 
   const connectToRoomSocket = useCallback(
@@ -358,46 +430,7 @@ export default function App() {
         } catch {
           return;
         }
-
-        switch (msg.type) {
-          case 'room:joined': {
-            setMyRole(msg.role);
-            if (msg.playerToken) {
-              setMyToken(msg.playerToken);
-              saveSeatToken(msg.room.code, msg.playerToken);
-            }
-            if (msg.role === 'w' || msg.role === 'b') {
-              setPlayerColor(msg.role);
-              setOrientation(msg.role);
-            }
-            applyRoomState(msg.room);
-            break;
-          }
-          case 'room:state': {
-            applyRoomState(msg.room);
-            break;
-          }
-          case 'clock:sync': {
-            setClocksMs(msg.clocksMs);
-            break;
-          }
-          case 'move:rejected': {
-            setFen(msg.fen);
-            showToast(msg.reason);
-            break;
-          }
-          case 'hint:blocked': {
-            setHintSuggestion(null);
-            setShowBestMove(false);
-            showToast(msg.message);
-            break;
-          }
-          case 'error': {
-            setSetupError(msg.message);
-            showToast(msg.message);
-            break;
-          }
-        }
+        handleServerMessage(msg);
       };
 
       socket.onclose = () => {
@@ -410,7 +443,7 @@ export default function App() {
         }
       };
     },
-    [applyRoomState, closeWebSocket, showToast],
+    [closeWebSocket, handleServerMessage],
   );
 
   // Clean up WebSocket on unmount
@@ -597,20 +630,21 @@ export default function App() {
       if (status !== 'active') return;
 
       if (mode === 'friend') {
-        if (!wsRef.current || wsRef.current.readyState !== WebSocket.OPEN || !roomState || !myToken) {
-          showToast('Reconnecting to server…');
+        if (!roomState || !myToken) {
+          showToast('Reconnecting to room…');
           return;
         }
-        wsRef.current.send(
-          JSON.stringify({
-            type: 'move:submit',
-            code: roomState.code,
-            playerToken: myToken,
-            from,
-            to,
-            promotion,
-          } satisfies ClientWsMessage),
-        );
+        const sent = sendRoomMessage({
+          type: 'move:submit',
+          code: roomState.code,
+          playerToken: myToken,
+          from,
+          to,
+          promotion,
+        });
+        if (!sent) {
+          showToast('Reconnecting to room…');
+        }
         return;
       }
 
@@ -689,6 +723,7 @@ export default function App() {
       reviewPly,
       roomState,
       myToken,
+      sendRoomMessage,
       clocksMs,
       timeControl.incrementSeconds,
       flipLocalEachTurn,
@@ -876,30 +911,15 @@ export default function App() {
   }) => {
     setSetupBusy(true);
     setSetupError(null);
-    try {
-      const res = await fetch('/api/rooms', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          timeControlId: opts.timeControl.id,
-          hostColor: opts.hostColor,
-          hostName: opts.hostName,
-        }),
-      });
-      if (!res.ok) {
-        throw new Error('Could not create room.');
-      }
-      const data = (await res.json()) as {
-        room: PublicRoomState;
-        role: PlayerColor;
-        playerToken: string;
-      };
-      saveSeatToken(data.room.code, data.playerToken);
+    closeWebSocket();
+
+    const enterRoomAsHost = (room: PublicRoomState, role: PlayerColor, token: string) => {
+      saveSeatToken(room.code, token);
       setMode('friend');
-      setMyRole(data.role);
-      setMyToken(data.playerToken);
-      setPlayerColor(data.role);
-      setOrientation(data.role);
+      setMyRole(role);
+      setMyToken(token);
+      setPlayerColor(role);
+      setOrientation(role);
       setIsPostGameReview(false);
       setShowBestMove(false);
       setHintSuggestion(null);
@@ -907,10 +927,58 @@ export default function App() {
       setReviewPly(null);
       setShowEndModal(false);
       prevMovesLenRef.current = 0;
-      prevStatusRef.current = data.room.status;
-      applyRoomState(data.room);
-      connectToRoomSocket(data.room.code, data.playerToken, opts.hostName);
+      prevStatusRef.current = room.status;
+      applyRoomState(room);
+    };
+
+    try {
+      // 1) Try full-stack backend server if available (e.g. local/Express hosting)
+      let backendOk = false;
+      try {
+        const controller = new AbortController();
+        const tid = window.setTimeout(() => controller.abort(), 1500);
+        const res = await fetch('/api/rooms', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            timeControlId: opts.timeControl.id,
+            hostColor: opts.hostColor,
+            hostName: opts.hostName,
+          }),
+          signal: controller.signal,
+        });
+        window.clearTimeout(tid);
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          const data = (await res.json()) as {
+            room: PublicRoomState;
+            role: PlayerColor;
+            playerToken: string;
+          };
+          backendOk = true;
+          enterRoomAsHost(data.room, data.role, data.playerToken);
+          connectToRoomSocket(data.room.code, data.playerToken, opts.hostName);
+        }
+      } catch {
+        backendOk = false;
+      }
+
+      // 2) On static hosts (Vercel, Netlify) & Android TV APK: use serverless PeerJS room!
+      if (!backendOk) {
+        const host = new P2PRoomHost({
+          hostColor: opts.hostColor,
+          timeControl: opts.timeControl,
+          hostName: opts.hostName,
+          onMessage: handleServerMessage,
+        });
+        p2pHostRef.current = host;
+        const room = await host.start();
+        activeRoomCodeRef.current = room.code;
+        setWsConnected(true);
+        enterRoomAsHost(room, host.hostColor, host.hostToken);
+      }
     } catch (err) {
+      closeWebSocket();
       setSetupError(err instanceof Error ? err.message : 'Unable to create room.');
     } finally {
       setSetupBusy(false);
@@ -921,13 +989,9 @@ export default function App() {
     const code = rawCode.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 6);
     setSetupBusy(true);
     setSetupError(null);
-    try {
-      const res = await fetch(`/api/rooms/${code}`);
-      if (!res.ok) {
-        setSetupError(`Room ${code} was not found.`);
-        setSetupBusy(false);
-        return;
-      }
+    closeWebSocket();
+
+    const prepareJoinState = () => {
       setMode('friend');
       setIsPostGameReview(false);
       setShowBestMove(false);
@@ -937,9 +1001,45 @@ export default function App() {
       setShowEndModal(false);
       prevMovesLenRef.current = 0;
       prevStatusRef.current = 'waiting';
-      connectToRoomSocket(code, getSavedSeatToken(code), name);
-    } catch {
-      setSetupError('Unable to reach multiplayer server.');
+    };
+
+    try {
+      // 1) Check full-stack backend server first if running
+      let joinedViaBackend = false;
+      try {
+        const controller = new AbortController();
+        const tid = window.setTimeout(() => controller.abort(), 1500);
+        const res = await fetch(`/api/rooms/${code}`, { signal: controller.signal });
+        window.clearTimeout(tid);
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          joinedViaBackend = true;
+          prepareJoinState();
+          connectToRoomSocket(code, getSavedSeatToken(code), name);
+          return;
+        }
+      } catch {
+        joinedViaBackend = false;
+      }
+
+      // 2) Otherwise join directly via serverless PeerJS room (Vercel, Netlify, APK, any browser!)
+      if (!joinedViaBackend) {
+        prepareJoinState();
+        const client = new P2PRoomClient({
+          onMessage: handleServerMessage,
+          onClose: () => {
+            setWsConnected(false);
+            showToast('Host disconnected from the room.');
+          },
+        });
+        p2pClientRef.current = client;
+        activeRoomCodeRef.current = code;
+        await client.connect(code, getSavedSeatToken(code), name);
+        setWsConnected(true);
+      }
+    } catch (err) {
+      closeWebSocket();
+      setSetupError(err instanceof Error ? err.message : `Room ${code} was not found.`);
     } finally {
       setSetupBusy(false);
     }
@@ -980,10 +1080,8 @@ export default function App() {
   const handleResign = () => {
     if (status !== 'active') return;
     if (mode === 'friend') {
-      if (wsRef.current?.readyState === WebSocket.OPEN && roomState && myToken) {
-        wsRef.current.send(
-          JSON.stringify({ type: 'game:resign', code: roomState.code, playerToken: myToken }),
-        );
+      if (roomState && myToken) {
+        sendRoomMessage({ type: 'game:resign', code: roomState.code, playerToken: myToken });
       }
       return;
     }
@@ -995,35 +1093,29 @@ export default function App() {
   };
 
   const handleDrawOfferOrAccept = (accept?: boolean) => {
-    if (mode !== 'friend' || !wsRef.current || !roomState || !myToken) return;
+    if (mode !== 'friend' || !roomState || !myToken) return;
     if (roomState.drawOfferBy && roomState.drawOfferBy !== myRole) {
-      wsRef.current.send(
-        JSON.stringify({
-          type: 'draw:respond',
-          code: roomState.code,
-          playerToken: myToken,
-          accept: accept ?? true,
-        }),
-      );
+      sendRoomMessage({
+        type: 'draw:respond',
+        code: roomState.code,
+        playerToken: myToken,
+        accept: accept ?? true,
+      });
     } else {
-      wsRef.current.send(
-        JSON.stringify({ type: 'draw:offer', code: roomState.code, playerToken: myToken }),
-      );
+      sendRoomMessage({ type: 'draw:offer', code: roomState.code, playerToken: myToken });
       showToast('Draw offer sent.');
     }
   };
 
   const handleRematch = () => {
     if (mode === 'friend') {
-      if (wsRef.current?.readyState === WebSocket.OPEN && roomState && myToken) {
-        wsRef.current.send(
-          JSON.stringify({
-            type: 'rematch:vote',
-            code: roomState.code,
-            playerToken: myToken,
-            accept: true,
-          }),
-        );
+      if (roomState && myToken) {
+        sendRoomMessage({
+          type: 'rematch:vote',
+          code: roomState.code,
+          playerToken: myToken,
+          accept: true,
+        });
       }
       return;
     }
