@@ -180,6 +180,9 @@ export function GameSetupView({
                       </button>
                     ))}
                   </div>
+                  <p className="mt-1.5 text-[11px] text-[#9AA0A6]">
+                    {DIFFICULTY_META[difficulty].description}
+                  </p>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">

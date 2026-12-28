@@ -186,6 +186,8 @@ export default function App() {
   });
   const [lastAnalysis, setLastAnalysis] = useState<LastMoveAnalysis | null>(null);
   const [engineThinking, setEngineThinking] = useState(false);
+  const engineWorkerRef = useRef<Worker | null>(null);
+  const engineReqIdRef = useRef(0);
 
   // Multiplayer state
   const [roomState, setRoomState] = useState<PublicRoomState | null>(null);
@@ -450,16 +452,29 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [mode, status, fen, clocksMs !== null, reviewPly]);
 
-  // Computer mode: trigger embedded AI engine move automatically on its turn
+  // Cleanup background AI worker on unmount
+  useEffect(() => {
+    return () => {
+      if (engineWorkerRef.current) {
+        engineWorkerRef.current.terminate();
+        engineWorkerRef.current = null;
+      }
+    };
+  }, []);
+
+  // Computer mode: trigger upgraded AI engine move in background Web Worker (with fallback)
   useEffect(() => {
     if (mode !== 'computer' || status !== 'active' || reviewPly !== null) return;
     const chess = new Chess(fen);
     if (chess.isGameOver()) return;
     if (chess.turn() === playerColor) return;
 
+    const reqId = ++engineReqIdRef.current;
+    let cancelled = false;
     setEngineThinking(true);
-    const timer = window.setTimeout(() => {
-      const best = computeEngineBestMove(fen, difficulty, 750);
+
+    const applyBestMove = (best: EngineMoveSuggestion | null) => {
+      if (cancelled || reqId !== engineReqIdRef.current) return;
       setEngineThinking(false);
       if (!best) return;
 
@@ -499,10 +514,45 @@ export default function App() {
         setResult(endRes);
         setShowEndModal(true);
       }
-    }, 480);
+    };
+
+    const budgetMs = DIFFICULTY_META[difficulty].timeBudgetMs;
+    const startTimer = window.setTimeout(() => {
+      if (cancelled) return;
+      // Use a background Web Worker when supported so UI, clocks, and TV remote stay smooth
+      if (typeof Worker !== 'undefined') {
+        try {
+          if (!engineWorkerRef.current) {
+            engineWorkerRef.current = new Worker(
+              new URL('./workers/engineWorker.ts', import.meta.url),
+              { type: 'module' },
+            );
+          }
+          const worker = engineWorkerRef.current;
+          worker.onmessage = (event: MessageEvent<{ requestId: number; result: EngineMoveSuggestion | null }>) => {
+            if (event.data.requestId === reqId) {
+              applyBestMove(event.data.result);
+            }
+          };
+          worker.onerror = () => {
+            worker.terminate();
+            engineWorkerRef.current = null;
+            applyBestMove(computeEngineBestMove(fen, difficulty, budgetMs));
+          };
+          worker.postMessage({ requestId: reqId, fen, difficulty, timeBudgetMs: budgetMs });
+          return;
+        } catch {
+          engineWorkerRef.current = null;
+        }
+      }
+
+      // Synchronous fallback for older Android TV WebViews
+      applyBestMove(computeEngineBestMove(fen, difficulty, budgetMs));
+    }, 280);
 
     return () => {
-      window.clearTimeout(timer);
+      cancelled = true;
+      window.clearTimeout(startTimer);
       setEngineThinking(false);
     };
   }, [mode, status, fen, playerColor, difficulty, reviewPly, moves.length, timeControl.incrementSeconds, triggerSoundForMove]);
@@ -521,7 +571,7 @@ export default function App() {
 
       if (hintsPermitted && (showBestMove || isPostGameReview)) {
         try {
-          const hint = requestGuardedHint(displayedFen, policyContext, 'advanced');
+          const hint = requestGuardedHint(displayedFen, policyContext, 'master');
           setHintSuggestion(hint);
           if (hint) {
             setEvalScore({ scoreCp: hint.scoreCp, mateIn: hint.mateIn });
@@ -1013,7 +1063,8 @@ export default function App() {
       return slot?.name || (color === 'w' ? 'White' : 'Black');
     }
     if (mode === 'computer') {
-      return color === playerColor ? 'You' : `Engine · ${DIFFICULTY_META[difficulty].label}`;
+      const meta = DIFFICULTY_META[difficulty];
+      return color === playerColor ? 'You' : `AI · ${meta.label} (${meta.rating})`;
     }
     return color === 'w' ? 'White' : 'Black';
   };

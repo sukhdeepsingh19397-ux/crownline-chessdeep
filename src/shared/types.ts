@@ -29,47 +29,78 @@ export const TIME_CONTROLS: TimeControlOption[] = [
 
 export const DIFFICULTY_META: Record<
   DifficultyLevel,
-  { label: string; rating: string; depth: number; randomness: number; quiescence: boolean; description: string }
+  {
+    label: string;
+    rating: string;
+    elo: number;
+    depth: number;
+    randomness: number;
+    blunderChance: number;
+    timeBudgetMs: number;
+    quiescence: boolean;
+    useBook: boolean;
+    description: string;
+  }
 > = {
   beginner: {
     label: 'Beginner',
     rating: '~700',
-    depth: 1,
-    randomness: 180,
+    elo: 700,
+    depth: 2,
+    randomness: 185,
+    blunderChance: 0.22,
+    timeBudgetMs: 180,
     quiescence: false,
-    description: 'Learns basic pieces and makes friendly mistakes',
+    useBook: false,
+    description: 'Friendly mistakes, basic piece moves, ideal for learning',
   },
   club: {
     label: 'Club',
-    rating: '~1100',
-    depth: 2,
-    randomness: 75,
-    quiescence: false,
-    description: 'Spotted captures and straightforward tactics',
+    rating: '~1150',
+    elo: 1150,
+    depth: 3,
+    randomness: 85,
+    blunderChance: 0.08,
+    timeBudgetMs: 320,
+    quiescence: true,
+    useBook: true,
+    description: 'Spots hanging pieces, captures, and straightforward forks',
   },
   intermediate: {
     label: 'Intermediate',
-    rating: '~1450',
-    depth: 2,
-    randomness: 20,
+    rating: '~1550',
+    elo: 1550,
+    depth: 5,
+    randomness: 32,
+    blunderChance: 0.02,
+    timeBudgetMs: 550,
     quiescence: true,
-    description: 'Solid opening play and tactical awareness',
+    useBook: true,
+    description: 'Solid opening book, sound tactics, and disciplined defense',
   },
   advanced: {
     label: 'Advanced',
-    rating: '~1750',
-    depth: 3,
-    randomness: 8,
+    rating: '~1900',
+    elo: 1900,
+    depth: 7,
+    randomness: 10,
+    blunderChance: 0,
+    timeBudgetMs: 1100,
     quiescence: true,
-    description: 'Strong positional play and sharp calculations',
+    useBook: true,
+    description: 'Sharp calculation, positional pressure, and strong endgames',
   },
   master: {
     label: 'Master',
-    rating: '~2050',
-    depth: 4,
+    rating: '~2300',
+    elo: 2300,
+    depth: 11,
     randomness: 0,
+    blunderChance: 0,
+    timeBudgetMs: 2200,
     quiescence: true,
-    description: 'Deep search with opening book and endgame precision',
+    useBook: true,
+    description: 'Full-strength AI with deep iterative search and PeSTO evaluation',
   },
 };
 
