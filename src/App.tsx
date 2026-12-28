@@ -1040,14 +1040,15 @@ export default function App() {
         }
       : null;
 
-  // Compute rock-solid pixel board size (avoids dvh/min/max bugs in older Android TV WebViews)
+  // Compute generous rock-solid pixel board size (works on every Android TV WebView)
   const isSideBySide = viewport.w >= 768;
-  const reservedVertical = isTvMode ? 196 : 210;
-  const reservedHorizontal = isSideBySide ? viewport.w * 0.36 + 80 : 60;
+  const sidebarWidth = viewport.w >= 1024 ? 340 : 292;
+  const reservedVertical = isSideBySide ? (viewport.h <= 600 ? 78 : 96) : 240;
+  const reservedHorizontal = isSideBySide ? sidebarWidth + 88 : 48;
   const boardMaxPx = Math.round(
     Math.max(
-      230,
-      Math.min(640, viewport.h - reservedVertical, viewport.w - reservedHorizontal),
+      240,
+      Math.min(720, viewport.h - reservedVertical, viewport.w - reservedHorizontal),
     ),
   );
 
@@ -1055,7 +1056,7 @@ export default function App() {
     <div className="min-h-screen flex flex-col bg-[#14171B] text-[#F1ECE2] overflow-x-hidden">
       {/* Clean 3-Zone Top Bar */}
       <header className="w-full border-b border-white/8 bg-[#14171B]/95 backdrop-blur-sm sticky top-0 z-30 pt-safe">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 h-13 flex items-center justify-between gap-6 sm:gap-8">
           <button
             type="button"
             onClick={returnToLobby}
@@ -1136,48 +1137,35 @@ export default function App() {
         )}
 
         {(status === 'active' || status === 'ended') && (
-          <div className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-5 py-2.5 sm:py-4 pb-safe">
-            <div className="grid grid-cols-1 md:grid-cols-12 gap-4 lg:gap-7 items-start">
-              {/* Left / Center: Eval Bar + Board + Player Strips */}
-              <div className="md:col-span-7 lg:col-span-8 flex flex-col items-center">
+          <div className="flex-1 w-full max-w-[1280px] mx-auto px-3 sm:px-6 py-3 sm:py-4 pb-safe">
+            <div className="flex flex-col md:flex-row items-center md:items-start justify-center gap-4 md:gap-7">
+              {/* Left: Spacious Full-Height Chessboard */}
+              <div className="w-full flex flex-col items-center md:flex-1 min-w-0">
                 <div
-                  className="w-full flex flex-col gap-1.5 sm:gap-2"
+                  className="w-full flex flex-col gap-2"
                   style={{ maxWidth: `${boardMaxPx}px` }}
                 >
-                  {/* Top Player Strip */}
-                  <div className="flex items-center justify-between gap-3 px-1">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span className="font-semibold text-sm sm:text-base text-[#F1ECE2] truncate">
+                  {/* Mobile-only Top Player Strip */}
+                  <div className="flex md:hidden items-center justify-between gap-3 px-1">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-sm text-[#F1ECE2] truncate">
                         {getPlayerLabel(topColor)}
-                      </span>
-                      {mode === 'friend' && roomState && (
-                        <span className="text-[11px] text-[#9AA0A6] shrink-0">
-                          {roomState.players[topColor]?.connected ? 'Connected' : 'Reconnecting'}
-                        </span>
-                      )}
-                      {mode === 'computer' && engineThinking && topColor !== playerColor && (
-                        <span className="text-xs text-[#D4A34A] shrink-0">Thinking…</span>
-                      )}
-                      <div className="hidden sm:flex items-center -space-x-1 ml-1">
-                        {getCapturedFor(topColor).slice(0, 8).map((p, idx) => (
-                          <ChessPiece
-                            key={`${p}-${idx}`}
-                            type={p}
-                            color={topColor === 'w' ? 'b' : 'w'}
-                            className="w-4 h-4 opacity-85"
-                          />
-                        ))}
-                        {getAdvantageFor(topColor) && (
-                          <span className="text-xs font-mono-tabular text-[#9AA0A6] pl-2">
-                            {getAdvantageFor(topColor)}
-                          </span>
-                        )}
+                      </div>
+                      <div className="text-[11px] text-[#9AA0A6]">
+                        {mode === 'friend' && roomState
+                          ? roomState.players[topColor]?.connected
+                            ? 'Connected'
+                            : 'Reconnecting'
+                          : mode === 'computer' && engineThinking && topColor !== playerColor
+                            ? 'Thinking…'
+                            : topColor === 'w'
+                              ? 'White'
+                              : 'Black'}
                       </div>
                     </div>
-
                     {clocksMs && (
                       <div
-                        className={`font-mono-tabular font-semibold px-3 py-1.5 rounded-lg text-sm sm:text-base min-w-[74px] text-center transition-colors ${
+                        className={`font-mono-tabular font-semibold px-3 py-1 rounded-lg text-sm min-w-[70px] text-center ${
                           liveChess.turn() === topColor && status === 'active'
                             ? 'bg-[#F1ECE2] text-[#14171B]'
                             : 'bg-[#1B1F25] text-[#9AA0A6] border border-white/8'
@@ -1188,7 +1176,7 @@ export default function App() {
                     )}
                   </div>
 
-                  {/* Board + Optional Eval Bar (Strictly hidden in active Friend matches) */}
+                  {/* Board + Optional Eval Bar */}
                   <div className="flex items-stretch gap-2.5 sm:gap-3 w-full">
                     {evalPermitted && showEvalBar && (
                       <EvalBar
@@ -1216,35 +1204,23 @@ export default function App() {
                     </div>
                   </div>
 
-                  {/* Bottom Player Strip */}
-                  <div className="flex items-center justify-between gap-3 px-1">
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <span className="font-semibold text-sm sm:text-base text-[#F1ECE2] truncate">
+                  {/* Mobile-only Bottom Player Strip */}
+                  <div className="flex md:hidden items-center justify-between gap-3 px-1">
+                    <div className="min-w-0">
+                      <div className="font-semibold text-sm text-[#F1ECE2] truncate">
                         {getPlayerLabel(bottomColor)}
-                      </span>
-                      {liveChess.turn() === bottomColor && status === 'active' && (
-                        <span className="text-xs text-[#D4A34A] shrink-0">Your turn</span>
-                      )}
-                      <div className="hidden sm:flex items-center -space-x-1 ml-1">
-                        {getCapturedFor(bottomColor).slice(0, 8).map((p, idx) => (
-                          <ChessPiece
-                            key={`${p}-${idx}`}
-                            type={p}
-                            color={bottomColor === 'w' ? 'b' : 'w'}
-                            className="w-4 h-4 opacity-85"
-                          />
-                        ))}
-                        {getAdvantageFor(bottomColor) && (
-                          <span className="text-xs font-mono-tabular text-[#9AA0A6] pl-2">
-                            {getAdvantageFor(bottomColor)}
-                          </span>
-                        )}
+                      </div>
+                      <div className="text-[11px] text-[#D4A34A]">
+                        {liveChess.turn() === bottomColor && status === 'active'
+                          ? 'Your turn'
+                          : bottomColor === 'w'
+                            ? 'White'
+                            : 'Black'}
                       </div>
                     </div>
-
                     {clocksMs && (
                       <div
-                        className={`font-mono-tabular font-semibold px-3 py-1.5 rounded-lg text-sm sm:text-base min-w-[74px] text-center transition-colors ${
+                        className={`font-mono-tabular font-semibold px-3 py-1 rounded-lg text-sm min-w-[70px] text-center ${
                           liveChess.turn() === bottomColor && status === 'active'
                             ? 'bg-[#F1ECE2] text-[#14171B]'
                             : 'bg-[#1B1F25] text-[#9AA0A6] border border-white/8'
@@ -1277,81 +1253,134 @@ export default function App() {
                       </div>
                     </div>
                   )}
-
-                  {/* Quick Board Utility Row */}
-                  <div className="flex items-center justify-between gap-2 pt-1 flex-wrap">
-                    <div className="flex items-center gap-1.5">
-                      <button
-                        type="button"
-                        onClick={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
-                        title="Flip board"
-                        aria-label="Flip board"
-                        className="min-h-[40px] px-3 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-xs text-[#C5C0B6] flex items-center gap-1.5 transition-colors"
-                      >
-                        <FlipVertical2 className="w-4 h-4" />
-                        <span>Flip</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={cycleTheme}
-                        title="Change board theme"
-                        aria-label="Change board theme"
-                        className="min-h-[40px] px-3 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-xs text-[#C5C0B6] flex items-center gap-1.5 capitalize transition-colors"
-                      >
-                        <Palette className="w-4 h-4" />
-                        <span>{boardTheme}</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setSoundOn((s) => !s)}
-                        aria-label={soundOn ? 'Mute sound' : 'Enable sound'}
-                        className="min-h-[40px] w-10 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-[#C5C0B6] flex items-center justify-center transition-colors"
-                      >
-                        {soundOn ? <Volume2 className="w-4 h-4" /> : <VolumeX className="w-4 h-4" />}
-                      </button>
-                    </div>
-
-                    {status === 'active' && (
-                      <div className="flex items-center gap-1.5">
-                        {mode === 'computer' && (
-                          <button
-                            type="button"
-                            onClick={handleUndo}
-                            disabled={moves.length === 0}
-                            className="min-h-[40px] px-3 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] disabled:opacity-40 border border-white/8 text-xs text-[#C5C0B6] flex items-center gap-1.5 transition-colors"
-                          >
-                            <Undo2 className="w-4 h-4" />
-                            <span>Undo</span>
-                          </button>
-                        )}
-                        {mode === 'friend' && myRole !== 'spectator' && (
-                          <button
-                            type="button"
-                            onClick={() => handleDrawOfferOrAccept()}
-                            className="min-h-[40px] px-3 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-xs text-[#C5C0B6] flex items-center gap-1.5 transition-colors"
-                          >
-                            <Handshake className="w-4 h-4" />
-                            <span>Draw</span>
-                          </button>
-                        )}
-                        {myRole !== 'spectator' && (
-                          <button
-                            type="button"
-                            onClick={handleResign}
-                            className="min-h-[40px] px-3 rounded-lg bg-[#1B1F25] hover:bg-[#3A2224] border border-white/8 text-xs text-[#E5989B] flex items-center gap-1.5 transition-colors"
-                          >
-                            <Flag className="w-4 h-4" />
-                            <span>Resign</span>
-                          </button>
-                        )}
-                      </div>
-                    )}
-                  </div>
                 </div>
               </div>
 
-              {/* Right Column: Mode Info, Fair-Play / Coach Panel & SAN Move History */}
-              <div className="md:col-span-5 lg:col-span-4 flex flex-col gap-3 w-full">
+              {/* Right Sidebar: Clean 2-line Player Cards, Controls, Coach & Moves */}
+              <div className="w-full md:w-[292px] lg:w-[340px] shrink-0 flex flex-col gap-3">
+                {/* Desktop / TV Player Matchup Card */}
+                <div className="hidden md:flex flex-col rounded-xl bg-[#1B1F25] border border-white/10 divide-y divide-white/8 overflow-hidden">
+                  {([topColor, bottomColor] as PlayerColor[]).map((color) => {
+                    const isTurn = liveChess.turn() === color && status === 'active';
+                    const capPieces = getCapturedFor(color);
+                    const adv = getAdvantageFor(color);
+                    return (
+                      <div
+                        key={color}
+                        className={`px-4 py-3 flex items-center justify-between gap-3 transition-colors ${
+                          isTurn ? 'bg-[#22272E]' : ''
+                        }`}
+                      >
+                        <div className="min-w-0 flex-1">
+                          <div className="text-sm font-semibold text-[#F1ECE2] truncate leading-snug">
+                            {getPlayerLabel(color)}
+                          </div>
+                          <div className="mt-0.5 flex items-center gap-2 text-xs text-[#9AA0A6] leading-snug min-h-[16px]">
+                            <span className={isTurn ? 'text-[#D4A34A] font-medium' : ''}>
+                              {mode === 'computer' && engineThinking && color !== playerColor
+                                ? 'Thinking…'
+                                : isTurn
+                                  ? 'To move'
+                                  : color === 'w'
+                                    ? 'White'
+                                    : 'Black'}
+                            </span>
+                            {capPieces.length > 0 && (
+                              <span className="flex items-center -space-x-1">
+                                {capPieces.slice(0, 6).map((p, idx) => (
+                                  <ChessPiece
+                                    key={`${p}-${idx}`}
+                                    type={p}
+                                    color={color === 'w' ? 'b' : 'w'}
+                                    className="w-3.5 h-3.5 opacity-90"
+                                  />
+                                ))}
+                              </span>
+                            )}
+                            {adv && <span className="font-mono-tabular text-[#CFCAC0]">{adv}</span>}
+                          </div>
+                        </div>
+
+                        {clocksMs && (
+                          <div
+                            className={`font-mono-tabular font-semibold px-3 py-1.5 rounded-lg text-sm min-w-[68px] text-center shrink-0 ${
+                              isTurn
+                                ? 'bg-[#F1ECE2] text-[#14171B]'
+                                : 'bg-[#14171B] text-[#9AA0A6] border border-white/8'
+                            }`}
+                          >
+                            {formatClock(clocksMs[color])}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+
+                {/* Roomy Board Utility Controls */}
+                <div className="grid grid-cols-3 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
+                    className="h-10 px-2.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-xs text-[#CFCAC0] flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    <FlipVertical2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Flip</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={cycleTheme}
+                    className="h-10 px-2.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-xs text-[#CFCAC0] flex items-center justify-center gap-1.5 capitalize transition-colors whitespace-nowrap"
+                  >
+                    <Palette className="w-3.5 h-3.5 shrink-0" />
+                    <span>{boardTheme}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSoundOn((s) => !s)}
+                    className="h-10 px-2.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-xs text-[#CFCAC0] flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    {soundOn ? <Volume2 className="w-3.5 h-3.5 shrink-0" /> : <VolumeX className="w-3.5 h-3.5 shrink-0" />}
+                    <span>{soundOn ? 'Sound' : 'Muted'}</span>
+                  </button>
+
+                  {status === 'active' && mode === 'computer' && (
+                    <button
+                      type="button"
+                      onClick={handleUndo}
+                      disabled={moves.length === 0}
+                      className="h-10 px-2.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] disabled:opacity-40 border border-white/8 text-xs text-[#CFCAC0] flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <Undo2 className="w-3.5 h-3.5 shrink-0" />
+                      <span>Undo</span>
+                    </button>
+                  )}
+
+                  {status === 'active' && mode === 'friend' && myRole !== 'spectator' && (
+                    <button
+                      type="button"
+                      onClick={() => handleDrawOfferOrAccept()}
+                      className="h-10 px-2.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-xs text-[#CFCAC0] flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                    >
+                      <Handshake className="w-3.5 h-3.5 shrink-0" />
+                      <span>Draw</span>
+                    </button>
+                  )}
+
+                  {status === 'active' && myRole !== 'spectator' && (
+                    <button
+                      type="button"
+                      onClick={handleResign}
+                      className={`h-10 px-2.5 rounded-lg bg-[#1B1F25] hover:bg-[#3A2224] border border-white/8 text-xs text-[#E5989B] flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                        mode === 'local' ? 'col-span-3' : 'col-span-2'
+                      }`}
+                    >
+                      <Flag className="w-3.5 h-3.5 shrink-0" />
+                      <span>Resign</span>
+                    </button>
+                  )}
+                </div>
+
                 {/* Fair-Play Shield Banner (Active Friend Match) — strictly NO hints or eval */}
                 {mode === 'friend' && status === 'active' && (
                   <div className="rounded-xl bg-[#1B1F25] border border-white/10 p-4 flex items-start gap-3">
