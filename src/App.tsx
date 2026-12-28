@@ -932,11 +932,30 @@ export default function App() {
     };
 
     try {
-      // 1) Try full-stack backend server if available (e.g. local/Express hosting)
-      let backendOk = false;
+      // 1) Primary: Global serverless PeerJS room (works identically across Vercel, APK, phones, PC & TV — no login, no 404!)
+      let p2pErr: unknown = null;
+      try {
+        const host = new P2PRoomHost({
+          hostColor: opts.hostColor,
+          timeControl: opts.timeControl,
+          hostName: opts.hostName,
+          onMessage: handleServerMessage,
+        });
+        p2pHostRef.current = host;
+        const room = await host.start();
+        activeRoomCodeRef.current = room.code;
+        setWsConnected(true);
+        enterRoomAsHost(room, host.hostColor, host.hostToken);
+        return;
+      } catch (err) {
+        p2pErr = err;
+        closeWebSocket();
+      }
+
+      // 2) Fallback: Try Express backend if running locally/full-stack
       try {
         const controller = new AbortController();
-        const tid = window.setTimeout(() => controller.abort(), 1500);
+        const tid = window.setTimeout(() => controller.abort(), 2000);
         const res = await fetch('/api/rooms', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -955,28 +974,15 @@ export default function App() {
             role: PlayerColor;
             playerToken: string;
           };
-          backendOk = true;
           enterRoomAsHost(data.room, data.role, data.playerToken);
           connectToRoomSocket(data.room.code, data.playerToken, opts.hostName);
+          return;
         }
       } catch {
-        backendOk = false;
+        // ignore fallback error, show primary error below
       }
 
-      // 2) On static hosts (Vercel, Netlify) & Android TV APK: use serverless PeerJS room!
-      if (!backendOk) {
-        const host = new P2PRoomHost({
-          hostColor: opts.hostColor,
-          timeControl: opts.timeControl,
-          hostName: opts.hostName,
-          onMessage: handleServerMessage,
-        });
-        p2pHostRef.current = host;
-        const room = await host.start();
-        activeRoomCodeRef.current = room.code;
-        setWsConnected(true);
-        enterRoomAsHost(room, host.hostColor, host.hostToken);
-      }
+      throw p2pErr instanceof Error ? p2pErr : new Error('Unable to create room.');
     } catch (err) {
       closeWebSocket();
       setSetupError(err instanceof Error ? err.message : 'Unable to create room.');
@@ -1004,26 +1010,9 @@ export default function App() {
     };
 
     try {
-      // 1) Check full-stack backend server first if running
-      let joinedViaBackend = false;
+      // 1) Primary: Connect directly via global PeerJS room
+      let p2pErr: unknown = null;
       try {
-        const controller = new AbortController();
-        const tid = window.setTimeout(() => controller.abort(), 1500);
-        const res = await fetch(`/api/rooms/${code}`, { signal: controller.signal });
-        window.clearTimeout(tid);
-        const contentType = res.headers.get('content-type') || '';
-        if (res.ok && contentType.includes('application/json')) {
-          joinedViaBackend = true;
-          prepareJoinState();
-          connectToRoomSocket(code, getSavedSeatToken(code), name);
-          return;
-        }
-      } catch {
-        joinedViaBackend = false;
-      }
-
-      // 2) Otherwise join directly via serverless PeerJS room (Vercel, Netlify, APK, any browser!)
-      if (!joinedViaBackend) {
         prepareJoinState();
         const client = new P2PRoomClient({
           onMessage: handleServerMessage,
@@ -1036,7 +1025,29 @@ export default function App() {
         activeRoomCodeRef.current = code;
         await client.connect(code, getSavedSeatToken(code), name);
         setWsConnected(true);
+        return;
+      } catch (err) {
+        p2pErr = err;
+        closeWebSocket();
       }
+
+      // 2) Fallback: Check Express backend server if running
+      try {
+        const controller = new AbortController();
+        const tid = window.setTimeout(() => controller.abort(), 2000);
+        const res = await fetch(`/api/rooms/${code}`, { signal: controller.signal });
+        window.clearTimeout(tid);
+        const contentType = res.headers.get('content-type') || '';
+        if (res.ok && contentType.includes('application/json')) {
+          prepareJoinState();
+          connectToRoomSocket(code, getSavedSeatToken(code), name);
+          return;
+        }
+      } catch {
+        // ignore fallback error
+      }
+
+      throw p2pErr instanceof Error ? p2pErr : new Error(`Room ${code} was not found.`);
     } catch (err) {
       closeWebSocket();
       setSetupError(err instanceof Error ? err.message : `Room ${code} was not found.`);

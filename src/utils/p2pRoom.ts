@@ -1,4 +1,4 @@
-import Peer, { type DataConnection } from 'peerjs';
+import { Peer, type DataConnection } from 'peerjs';
 import { Chess } from 'chess.js';
 import type {
   ClientWsMessage,
@@ -16,12 +16,26 @@ import { TIME_CONTROLS } from '../shared/types.ts';
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 const PEER_PREFIX = 'crownline-chess-v1-';
 
-const ICE_SERVERS = [
+const ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun2.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
+  {
+    urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'],
+    username: 'peerjs',
+    credential: 'peerjsp',
+  },
 ];
+
+const PEER_OPTIONS = {
+  host: '0.peerjs.com',
+  port: 443,
+  secure: true,
+  path: '/',
+  debug: 0,
+  config: { iceServers: ICE_SERVERS },
+};
 
 export function generateRoomCode(): string {
   const bytes = new Uint8Array(6);
@@ -114,17 +128,27 @@ export class P2PRoomHost {
       }
 
       const peerId = `${PEER_PREFIX}${this.code}`;
-      const peer = new Peer(peerId, { config: { iceServers: ICE_SERVERS } });
+      let peer: Peer;
+      try {
+        peer = new Peer(peerId, PEER_OPTIONS);
+      } catch (err) {
+        reject(new Error(`Unable to start multiplayer room (${err instanceof Error ? err.message : 'browser error'}).`));
+        return;
+      }
       this.peer = peer;
       let settled = false;
 
       const timeout = window.setTimeout(() => {
         if (!settled) {
           settled = true;
-          peer.destroy();
+          try {
+            peer.destroy();
+          } catch {
+            // ignore
+          }
           reject(new Error('Connection timed out. Please check internet and try again.'));
         }
-      }, 10000);
+      }, 15000);
 
       peer.on('open', () => {
         if (settled) return;
@@ -138,18 +162,38 @@ export class P2PRoomHost {
         this.attachConnection(conn);
       });
 
+      peer.on('disconnected', () => {
+        if (!this.destroyed && peer && !peer.destroyed) {
+          try {
+            peer.reconnect();
+          } catch {
+            // ignore
+          }
+        }
+      });
+
       peer.on('error', (err) => {
         if (!settled) {
           window.clearTimeout(timeout);
-          if (err.type === 'unavailable-id' && attempt < 3) {
+          if (err.type === 'unavailable-id' && attempt < 4) {
             settled = true;
-            peer.destroy();
+            try {
+              peer.destroy();
+            } catch {
+              // ignore
+            }
             this.code = generateRoomCode();
             this.start(attempt + 1).then(resolve, reject);
             return;
           }
           settled = true;
-          reject(new Error('Could not open private room. Check your internet connection.'));
+          reject(
+            new Error(
+              err.type === 'browser-incompatible'
+                ? 'This browser does not support live room connections. Please update your browser or Chrome.'
+                : `Could not open private room (${err.type || 'network'}). Check your internet and try again.`,
+            ),
+          );
         }
       });
     });
@@ -515,7 +559,13 @@ export class P2PRoomClient {
         return;
       }
 
-      const peer = new Peer({ config: { iceServers: ICE_SERVERS } });
+      let peer: Peer;
+      try {
+        peer = new Peer(PEER_OPTIONS);
+      } catch (err) {
+        reject(new Error(`Unable to join room (${err instanceof Error ? err.message : 'browser error'}).`));
+        return;
+      }
       this.peer = peer;
       let settled = false;
 
@@ -525,7 +575,7 @@ export class P2PRoomClient {
           this.destroy();
           reject(new Error(`Room ${code} was not found or the host closed the game.`));
         }
-      }, 10000);
+      }, 15000);
 
       peer.on('open', () => {
         const conn = peer.connect(`${PEER_PREFIX}${code}`, { reliable: true });
