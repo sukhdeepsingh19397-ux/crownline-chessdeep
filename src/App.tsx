@@ -130,6 +130,23 @@ export default function App() {
   const [soundOn, setSoundOn] = useState(true);
   const [showBlueprint, setShowBlueprint] = useState(false);
   const [showApkSlides, setShowApkSlides] = useState(false);
+  const [viewport, setViewport] = useState(() => ({
+    w: typeof window !== 'undefined' ? window.innerWidth : 1280,
+    h: typeof window !== 'undefined' ? window.innerHeight : 720,
+  }));
+
+  useEffect(() => {
+    const updateViewport = () => {
+      setViewport({ w: window.innerWidth, h: window.innerHeight });
+    };
+    updateViewport();
+    window.addEventListener('resize', updateViewport);
+    window.addEventListener('orientationchange', updateViewport);
+    return () => {
+      window.removeEventListener('resize', updateViewport);
+      window.removeEventListener('orientationchange', updateViewport);
+    };
+  }, []);
 
   // High-level game state
   const [mode, setMode] = useState<GameMode>('computer');
@@ -1023,8 +1040,19 @@ export default function App() {
         }
       : null;
 
+  // Compute rock-solid pixel board size (avoids dvh/min/max bugs in older Android TV WebViews)
+  const isSideBySide = viewport.w >= 768;
+  const reservedVertical = isTvMode ? 196 : 210;
+  const reservedHorizontal = isSideBySide ? viewport.w * 0.36 + 80 : 60;
+  const boardMaxPx = Math.round(
+    Math.max(
+      230,
+      Math.min(640, viewport.h - reservedVertical, viewport.w - reservedHorizontal),
+    ),
+  );
+
   return (
-    <div className={`min-h-screen flex flex-col bg-[#14171B] text-[#F1ECE2] ${isTvMode ? 'tv-overscan' : ''}`}>
+    <div className="min-h-screen flex flex-col bg-[#14171B] text-[#F1ECE2] overflow-x-hidden">
       {/* Clean 3-Zone Top Bar */}
       <header className="w-full border-b border-white/8 bg-[#14171B]/95 backdrop-blur-sm sticky top-0 z-30 pt-safe">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
@@ -1108,13 +1136,13 @@ export default function App() {
         )}
 
         {(status === 'active' || status === 'ended') && (
-          <div className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6 pb-safe">
-            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 lg:gap-8 items-start">
+          <div className="flex-1 w-full max-w-7xl mx-auto px-3 sm:px-5 py-2.5 sm:py-4 pb-safe">
+            <div className="grid grid-cols-1 md:grid-cols-12 gap-4 lg:gap-7 items-start">
               {/* Left / Center: Eval Bar + Board + Player Strips */}
-              <div className="lg:col-span-8 flex flex-col items-center">
+              <div className="md:col-span-7 lg:col-span-8 flex flex-col items-center">
                 <div
-                  className="w-full flex flex-col gap-2"
-                  style={{ maxWidth: 'min(680px, max(280px, calc(100dvh - 228px)))' }}
+                  className="w-full flex flex-col gap-1.5 sm:gap-2"
+                  style={{ maxWidth: `${boardMaxPx}px` }}
                 >
                   {/* Top Player Strip */}
                   <div className="flex items-center justify-between gap-3 px-1">
@@ -1323,7 +1351,7 @@ export default function App() {
               </div>
 
               {/* Right Column: Mode Info, Fair-Play / Coach Panel & SAN Move History */}
-              <div className="lg:col-span-4 flex flex-col gap-4 w-full">
+              <div className="md:col-span-5 lg:col-span-4 flex flex-col gap-3 w-full">
                 {/* Fair-Play Shield Banner (Active Friend Match) — strictly NO hints or eval */}
                 {mode === 'friend' && status === 'active' && (
                   <div className="rounded-xl bg-[#1B1F25] border border-white/10 p-4 flex items-start gap-3">

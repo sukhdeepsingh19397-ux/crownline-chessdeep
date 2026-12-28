@@ -82,13 +82,10 @@ export function GameSetupView({
         isTvMode ? 'py-6 sm:py-10' : 'py-8 sm:py-12 lg:py-16'
       }`}
     >
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 lg:gap-12 items-center">
+      <div className="grid grid-cols-1 md:grid-cols-12 gap-6 lg:gap-12 items-center">
         {/* Left: Focal Board Showcase (Desktop / TV) */}
-        <div className="lg:col-span-6 order-2 lg:order-1">
-          <div
-            className="w-full mx-auto"
-            style={{ maxWidth: 'min(500px, max(280px, calc(100dvh - 200px)))' }}
-          >
+        <div className="md:col-span-5 lg:col-span-6 order-2 md:order-1">
+          <div className="w-full max-w-[380px] lg:max-w-[440px] mx-auto">
             <Board
               fen={PREVIEW_FEN}
               orientation="w"

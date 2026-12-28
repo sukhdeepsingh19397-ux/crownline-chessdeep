@@ -233,8 +233,23 @@ export function Board({
   }, [hintArrow, flipped]);
 
   return (
-    <div className="relative w-full aspect-square select-none rounded-lg overflow-hidden shadow-[0_20px_50px_rgba(0,0,0,0.48)] ring-1 ring-white/10">
-      <div className="absolute inset-0 grid grid-cols-8 grid-rows-8 w-full h-full touch-manipulation">
+    <div
+      className="relative w-full select-none rounded-lg overflow-hidden shadow-[0_20px_50px_rgba(0,0,0,0.48)] ring-1 ring-white/10"
+      style={{ width: '100%', paddingBottom: '100%', height: 0 }}
+    >
+      <div
+        className="absolute inset-0 grid grid-cols-8 grid-rows-8 w-full h-full touch-manipulation"
+        style={{
+          position: 'absolute',
+          top: 0,
+          right: 0,
+          bottom: 0,
+          left: 0,
+          display: 'grid',
+          gridTemplateColumns: 'repeat(8, minmax(0, 1fr))',
+          gridTemplateRows: 'repeat(8, minmax(0, 1fr))',
+        }}
+      >
         {orderedRanks.map((rank, displayRow) =>
           orderedFiles.map((file, displayCol) => {
             const sq = `${file}${rank}`;
