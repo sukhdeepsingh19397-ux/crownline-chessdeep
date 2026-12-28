@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type Square } from 'chess.js';
 import {
+  ArrowLeft,
   ChevronLeft,
   ChevronRight,
   Flag,
@@ -10,6 +11,7 @@ import {
   Palette,
   RotateCcw,
   ShieldCheck,
+  Tv,
   Undo2,
   Volume2,
   VolumeX,
@@ -1040,21 +1042,24 @@ export default function App() {
         }
       : null;
 
-  // Compute generous rock-solid pixel board size (works on every Android TV WebView)
+  // Compute generous full-screen pixel board size (works on every Android TV WebView)
   const isSideBySide = viewport.w >= 768;
-  const sidebarWidth = viewport.w >= 1024 ? 340 : 292;
-  const reservedVertical = isSideBySide ? (viewport.h <= 600 ? 78 : 96) : 240;
-  const reservedHorizontal = isSideBySide ? sidebarWidth + 88 : 48;
+  const isPlayingFullScreen = status === 'active' || status === 'ended';
+  const sidebarWidth = viewport.w >= 1024 ? 252 : 228;
+  const evalBarReserve = isSideBySide && evalPermitted && showEvalBar ? 28 : 0;
+  const reservedVertical = isSideBySide ? 20 : 184;
+  const reservedHorizontal = isSideBySide ? sidebarWidth + evalBarReserve + 44 : 24;
   const boardMaxPx = Math.round(
     Math.max(
       240,
-      Math.min(720, viewport.h - reservedVertical, viewport.w - reservedHorizontal),
+      Math.min(960, viewport.h - reservedVertical, viewport.w - reservedHorizontal),
     ),
   );
 
   return (
     <div className="min-h-screen flex flex-col bg-[#14171B] text-[#F1ECE2] overflow-x-hidden">
-      {/* Clean 3-Zone Top Bar */}
+      {/* Clean 3-Zone Top Bar (hidden during full-screen active/ended play) */}
+      {!isPlayingFullScreen && (
       <header className="w-full border-b border-white/8 bg-[#14171B]/95 backdrop-blur-sm sticky top-0 z-30 pt-safe">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 h-13 flex items-center justify-between gap-6 sm:gap-8">
           <button
@@ -1111,6 +1116,7 @@ export default function App() {
           </button>
         </div>
       </header>
+      )}
 
       {/* Main Content */}
       <main className="flex-1 flex flex-col">
@@ -1137,21 +1143,43 @@ export default function App() {
         )}
 
         {(status === 'active' || status === 'ended') && (
-          <div className="flex-1 w-full max-w-[1280px] mx-auto px-3 sm:px-6 py-3 sm:py-4 pb-safe">
-            <div className="flex flex-col md:flex-row items-center md:items-start justify-center gap-4 md:gap-7">
-              {/* Left: Spacious Full-Height Chessboard */}
+          <div className="flex-1 w-full min-h-screen flex items-center justify-center px-2 sm:px-3 py-2 pt-safe pb-safe">
+            <div className="w-full max-w-[1400px] flex flex-col md:flex-row items-center justify-center gap-2.5 md:gap-4">
+              {/* Left: Full-Screen Maximum Chessboard */}
               <div className="w-full flex flex-col items-center md:flex-1 min-w-0">
                 <div
-                  className="w-full flex flex-col gap-2"
+                  className="w-full flex flex-col gap-1.5"
                   style={{ maxWidth: `${boardMaxPx}px` }}
                 >
+                  {/* Mobile-only Slim Back + TV Bar */}
+                  <div className="flex md:hidden items-center justify-between gap-2 px-0.5">
+                    <button
+                      type="button"
+                      onClick={returnToLobby}
+                      className="h-7 px-2.5 rounded-md bg-[#1B1F25] border border-white/10 text-[11px] font-medium text-[#CFCAC0] flex items-center gap-1"
+                    >
+                      <ArrowLeft className="w-3 h-3" />
+                      <span>Lobby</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setIsTvMode((v) => !v)}
+                      className={`h-7 px-2.5 rounded-md bg-[#1B1F25] border border-white/10 text-[11px] font-medium flex items-center gap-1 ${
+                        isTvMode ? 'text-[#F0C451] border-[#D4A34A]/40' : 'text-[#9AA0A6]'
+                      }`}
+                    >
+                      <Tv className="w-3 h-3" />
+                      <span>TV</span>
+                    </button>
+                  </div>
+
                   {/* Mobile-only Top Player Strip */}
-                  <div className="flex md:hidden items-center justify-between gap-3 px-1">
+                  <div className="flex md:hidden items-center justify-between gap-2 px-0.5">
                     <div className="min-w-0">
-                      <div className="font-semibold text-sm text-[#F1ECE2] truncate">
+                      <div className="font-semibold text-xs text-[#F1ECE2] truncate">
                         {getPlayerLabel(topColor)}
                       </div>
-                      <div className="text-[11px] text-[#9AA0A6]">
+                      <div className="text-[10px] text-[#9AA0A6]">
                         {mode === 'friend' && roomState
                           ? roomState.players[topColor]?.connected
                             ? 'Connected'
@@ -1165,7 +1193,7 @@ export default function App() {
                     </div>
                     {clocksMs && (
                       <div
-                        className={`font-mono-tabular font-semibold px-3 py-1 rounded-lg text-sm min-w-[70px] text-center ${
+                        className={`font-mono-tabular font-semibold px-2.5 py-0.5 rounded-md text-xs min-w-[60px] text-center ${
                           liveChess.turn() === topColor && status === 'active'
                             ? 'bg-[#F1ECE2] text-[#14171B]'
                             : 'bg-[#1B1F25] text-[#9AA0A6] border border-white/8'
@@ -1177,7 +1205,7 @@ export default function App() {
                   </div>
 
                   {/* Board + Optional Eval Bar */}
-                  <div className="flex items-stretch gap-2.5 sm:gap-3 w-full">
+                  <div className="flex items-stretch gap-2 w-full">
                     {evalPermitted && showEvalBar && (
                       <EvalBar
                         scoreCp={evalScore.scoreCp}
@@ -1205,12 +1233,12 @@ export default function App() {
                   </div>
 
                   {/* Mobile-only Bottom Player Strip */}
-                  <div className="flex md:hidden items-center justify-between gap-3 px-1">
+                  <div className="flex md:hidden items-center justify-between gap-2 px-0.5">
                     <div className="min-w-0">
-                      <div className="font-semibold text-sm text-[#F1ECE2] truncate">
+                      <div className="font-semibold text-xs text-[#F1ECE2] truncate">
                         {getPlayerLabel(bottomColor)}
                       </div>
-                      <div className="text-[11px] text-[#D4A34A]">
+                      <div className="text-[10px] text-[#D4A34A]">
                         {liveChess.turn() === bottomColor && status === 'active'
                           ? 'Your turn'
                           : bottomColor === 'w'
@@ -1220,7 +1248,7 @@ export default function App() {
                     </div>
                     {clocksMs && (
                       <div
-                        className={`font-mono-tabular font-semibold px-3 py-1 rounded-lg text-sm min-w-[70px] text-center ${
+                        className={`font-mono-tabular font-semibold px-2.5 py-0.5 rounded-md text-xs min-w-[60px] text-center ${
                           liveChess.turn() === bottomColor && status === 'active'
                             ? 'bg-[#F1ECE2] text-[#14171B]'
                             : 'bg-[#1B1F25] text-[#9AA0A6] border border-white/8'
@@ -1233,20 +1261,20 @@ export default function App() {
 
                   {/* Incoming Draw Offer Bar (Multiplayer) */}
                   {incomingDrawOffer && (
-                    <div className="mt-1 flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-[#22272E] border border-[#D4A34A]/50">
-                      <span className="text-sm text-[#F1ECE2]">Opponent offered a draw</span>
-                      <div className="flex items-center gap-2">
+                    <div className="mt-1 flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-[#22272E] border border-[#D4A34A]/50">
+                      <span className="text-xs text-[#F1ECE2]">Opponent offered a draw</span>
+                      <div className="flex items-center gap-1.5">
                         <button
                           type="button"
                           onClick={() => handleDrawOfferOrAccept(true)}
-                          className="px-3.5 py-1.5 rounded-lg bg-[#D4A34A] text-[#14171B] text-xs font-semibold"
+                          className="px-2.5 py-1 rounded-md bg-[#D4A34A] text-[#14171B] text-[11px] font-semibold"
                         >
                           Accept
                         </button>
                         <button
                           type="button"
                           onClick={() => handleDrawOfferOrAccept(false)}
-                          className="px-3.5 py-1.5 rounded-lg bg-white/10 text-[#F1ECE2] text-xs font-medium"
+                          className="px-2.5 py-1 rounded-md bg-white/10 text-[#F1ECE2] text-[11px] font-medium"
                         >
                           Decline
                         </button>
@@ -1256,10 +1284,34 @@ export default function App() {
                 </div>
               </div>
 
-              {/* Right Sidebar: Clean 2-line Player Cards, Controls, Coach & Moves */}
-              <div className="w-full md:w-[292px] lg:w-[340px] shrink-0 flex flex-col gap-3">
-                {/* Desktop / TV Player Matchup Card */}
-                <div className="hidden md:flex flex-col rounded-xl bg-[#1B1F25] border border-white/10 divide-y divide-white/8 overflow-hidden">
+              {/* Right Sidebar: Slim, Compact Help Tools */}
+              <div className="w-full md:w-[228px] lg:w-[252px] shrink-0 flex flex-col gap-2">
+                {/* Desktop / TV Slim Back + TV Toggle Row */}
+                <div className="hidden md:flex items-center justify-between gap-1.5">
+                  <button
+                    type="button"
+                    onClick={returnToLobby}
+                    className="h-8 px-2.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/10 text-[11px] font-medium text-[#E2DDD2] flex items-center gap-1.5 transition-colors whitespace-nowrap"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5 shrink-0" />
+                    <span>Lobby</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsTvMode((v) => !v)}
+                    className={`h-8 px-2.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border text-[11px] font-medium flex items-center gap-1.5 transition-colors whitespace-nowrap ${
+                      isTvMode
+                        ? 'border-[#D4A34A]/50 text-[#F0C451]'
+                        : 'border-white/10 text-[#9AA0A6]'
+                    }`}
+                  >
+                    <Tv className="w-3.5 h-3.5 shrink-0" />
+                    <span>{isTvMode ? 'TV On' : 'TV'}</span>
+                  </button>
+                </div>
+
+                {/* Desktop / TV Compact Player Matchup Card */}
+                <div className="hidden md:flex flex-col rounded-lg bg-[#1B1F25] border border-white/10 divide-y divide-white/8 overflow-hidden">
                   {([topColor, bottomColor] as PlayerColor[]).map((color) => {
                     const isTurn = liveChess.turn() === color && status === 'active';
                     const capPieces = getCapturedFor(color);
@@ -1267,15 +1319,15 @@ export default function App() {
                     return (
                       <div
                         key={color}
-                        className={`px-4 py-3 flex items-center justify-between gap-3 transition-colors ${
+                        className={`px-3 py-2 flex items-center justify-between gap-2 transition-colors ${
                           isTurn ? 'bg-[#22272E]' : ''
                         }`}
                       >
                         <div className="min-w-0 flex-1">
-                          <div className="text-sm font-semibold text-[#F1ECE2] truncate leading-snug">
+                          <div className="text-xs font-semibold text-[#F1ECE2] truncate leading-tight">
                             {getPlayerLabel(color)}
                           </div>
-                          <div className="mt-0.5 flex items-center gap-2 text-xs text-[#9AA0A6] leading-snug min-h-[16px]">
+                          <div className="mt-0.5 flex items-center gap-1.5 text-[10px] text-[#9AA0A6] leading-tight min-h-[14px]">
                             <span className={isTurn ? 'text-[#D4A34A] font-medium' : ''}>
                               {mode === 'computer' && engineThinking && color !== playerColor
                                 ? 'Thinking…'
@@ -1292,7 +1344,7 @@ export default function App() {
                                     key={`${p}-${idx}`}
                                     type={p}
                                     color={color === 'w' ? 'b' : 'w'}
-                                    className="w-3.5 h-3.5 opacity-90"
+                                    className="w-3 h-3 opacity-90"
                                   />
                                 ))}
                               </span>
@@ -1303,7 +1355,7 @@ export default function App() {
 
                         {clocksMs && (
                           <div
-                            className={`font-mono-tabular font-semibold px-3 py-1.5 rounded-lg text-sm min-w-[68px] text-center shrink-0 ${
+                            className={`font-mono-tabular font-semibold px-2 py-1 rounded-md text-xs min-w-[54px] text-center shrink-0 ${
                               isTurn
                                 ? 'bg-[#F1ECE2] text-[#14171B]'
                                 : 'bg-[#14171B] text-[#9AA0A6] border border-white/8'
@@ -1317,30 +1369,30 @@ export default function App() {
                   })}
                 </div>
 
-                {/* Roomy Board Utility Controls */}
-                <div className="grid grid-cols-3 gap-2">
+                {/* Compact Board Utility Controls */}
+                <div className="grid grid-cols-3 gap-1.5">
                   <button
                     type="button"
                     onClick={() => setOrientation((o) => (o === 'w' ? 'b' : 'w'))}
-                    className="h-10 px-2.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-xs text-[#CFCAC0] flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                    className="h-8 px-1.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-[11px] text-[#CFCAC0] flex items-center justify-center gap-1 transition-colors whitespace-nowrap"
                   >
-                    <FlipVertical2 className="w-3.5 h-3.5 shrink-0" />
+                    <FlipVertical2 className="w-3 h-3 shrink-0" />
                     <span>Flip</span>
                   </button>
                   <button
                     type="button"
                     onClick={cycleTheme}
-                    className="h-10 px-2.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-xs text-[#CFCAC0] flex items-center justify-center gap-1.5 capitalize transition-colors whitespace-nowrap"
+                    className="h-8 px-1.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-[11px] text-[#CFCAC0] flex items-center justify-center gap-1 capitalize transition-colors whitespace-nowrap"
                   >
-                    <Palette className="w-3.5 h-3.5 shrink-0" />
+                    <Palette className="w-3 h-3 shrink-0" />
                     <span>{boardTheme}</span>
                   </button>
                   <button
                     type="button"
                     onClick={() => setSoundOn((s) => !s)}
-                    className="h-10 px-2.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-xs text-[#CFCAC0] flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                    className="h-8 px-1.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-[11px] text-[#CFCAC0] flex items-center justify-center gap-1 transition-colors whitespace-nowrap"
                   >
-                    {soundOn ? <Volume2 className="w-3.5 h-3.5 shrink-0" /> : <VolumeX className="w-3.5 h-3.5 shrink-0" />}
+                    {soundOn ? <Volume2 className="w-3 h-3 shrink-0" /> : <VolumeX className="w-3 h-3 shrink-0" />}
                     <span>{soundOn ? 'Sound' : 'Muted'}</span>
                   </button>
 
@@ -1349,9 +1401,9 @@ export default function App() {
                       type="button"
                       onClick={handleUndo}
                       disabled={moves.length === 0}
-                      className="h-10 px-2.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] disabled:opacity-40 border border-white/8 text-xs text-[#CFCAC0] flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                      className="h-8 px-1.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] disabled:opacity-40 border border-white/8 text-[11px] text-[#CFCAC0] flex items-center justify-center gap-1 transition-colors whitespace-nowrap"
                     >
-                      <Undo2 className="w-3.5 h-3.5 shrink-0" />
+                      <Undo2 className="w-3 h-3 shrink-0" />
                       <span>Undo</span>
                     </button>
                   )}
@@ -1360,9 +1412,9 @@ export default function App() {
                     <button
                       type="button"
                       onClick={() => handleDrawOfferOrAccept()}
-                      className="h-10 px-2.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-xs text-[#CFCAC0] flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap"
+                      className="h-8 px-1.5 rounded-lg bg-[#1B1F25] hover:bg-[#252B33] border border-white/8 text-[11px] text-[#CFCAC0] flex items-center justify-center gap-1 transition-colors whitespace-nowrap"
                     >
-                      <Handshake className="w-3.5 h-3.5 shrink-0" />
+                      <Handshake className="w-3 h-3 shrink-0" />
                       <span>Draw</span>
                     </button>
                   )}
@@ -1371,11 +1423,11 @@ export default function App() {
                     <button
                       type="button"
                       onClick={handleResign}
-                      className={`h-10 px-2.5 rounded-lg bg-[#1B1F25] hover:bg-[#3A2224] border border-white/8 text-xs text-[#E5989B] flex items-center justify-center gap-1.5 transition-colors whitespace-nowrap ${
+                      className={`h-8 px-1.5 rounded-lg bg-[#1B1F25] hover:bg-[#3A2224] border border-white/8 text-[11px] text-[#E5989B] flex items-center justify-center gap-1 transition-colors whitespace-nowrap ${
                         mode === 'local' ? 'col-span-3' : 'col-span-2'
                       }`}
                     >
-                      <Flag className="w-3.5 h-3.5 shrink-0" />
+                      <Flag className="w-3 h-3 shrink-0" />
                       <span>Resign</span>
                     </button>
                   )}
@@ -1383,77 +1435,77 @@ export default function App() {
 
                 {/* Fair-Play Shield Banner (Active Friend Match) — strictly NO hints or eval */}
                 {mode === 'friend' && status === 'active' && (
-                  <div className="rounded-xl bg-[#1B1F25] border border-white/10 p-4 flex items-start gap-3">
-                    <ShieldCheck className="w-5 h-5 text-[#D4A34A] shrink-0 mt-0.5" />
-                    <div>
-                      <div className="text-sm font-semibold text-[#F1ECE2]">
-                        Fair Play · Room {roomState?.code}
+                  <div className="rounded-lg bg-[#1B1F25] border border-white/10 p-2.5 flex items-start gap-2">
+                    <ShieldCheck className="w-4 h-4 text-[#D4A34A] shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <div className="text-xs font-semibold text-[#F1ECE2]">
+                        Fair Play · {roomState?.code}
                       </div>
-                      <p className="text-xs text-[#9AA0A6] mt-1 leading-relaxed">
-                        Engine hints, best-move arrows, and evaluation bars are completely disabled on both clients until this match ends.
+                      <p className="text-[11px] text-[#9AA0A6] mt-0.5 leading-snug">
+                        Hints and eval bar are disabled until the match ends.
                       </p>
-                      <div className="mt-2 text-[11px] font-mono-tabular text-[#9AA0A6]">
-                        {wsConnected ? 'Live sync active' : 'Reconnecting…'} ·{' '}
+                      <div className="mt-1 text-[10px] font-mono-tabular text-[#9AA0A6]">
+                        {wsConnected ? 'Live sync' : 'Reconnecting…'} ·{' '}
                         {myRole === 'spectator' ? 'Spectating' : `Playing ${myRole === 'w' ? 'White' : 'Black'}`}
                       </div>
                     </div>
                   </div>
                 )}
 
-                {/* Coach Panel (ONLY rendered when allowed by HintPolicyGuard) */}
+                {/* Compact Coach Panel (ONLY rendered when allowed by HintPolicyGuard) */}
                 {hintsPermitted && (
-                  <div className="rounded-xl bg-[#1B1F25] border border-white/10 p-4 space-y-3.5">
+                  <div className="rounded-lg bg-[#1B1F25] border border-white/10 p-2.5 space-y-2">
                     <div className="flex items-center justify-between gap-2">
-                      <h2 className="text-sm font-semibold text-[#F1ECE2]">
-                        {isPostGameReview ? 'Post-game review' : 'Coach & analysis'}
+                      <h2 className="text-xs font-semibold text-[#F1ECE2]">
+                        {isPostGameReview ? 'Post-game review' : 'Coach'}
                       </h2>
                       <button
                         type="button"
                         onClick={() => setShowEvalBar((v) => !v)}
-                        className="text-xs text-[#9AA0A6] hover:text-[#F1ECE2] transition-colors"
+                        className="text-[11px] text-[#9AA0A6] hover:text-[#F1ECE2] transition-colors"
                       >
-                        Eval bar: {showEvalBar ? 'On' : 'Off'}
+                        Eval: {showEvalBar ? 'On' : 'Off'}
                       </button>
                     </div>
 
                     <button
                       type="button"
                       onClick={() => setShowBestMove((v) => !v)}
-                      className={`w-full h-10 rounded-lg text-xs sm:text-sm font-medium flex items-center justify-center gap-2 transition-colors border ${
+                      className={`w-full h-8 rounded-md text-[11px] font-medium flex items-center justify-center gap-1.5 transition-colors border ${
                         showBestMove
                           ? 'bg-[#10B981]/15 border-[#10B981]/50 text-[#6EE7B7]'
                           : 'bg-[#252B33] hover:bg-[#2F3640] border-white/10 text-[#F1ECE2]'
                       }`}
                     >
-                      <Lightbulb className="w-4 h-4" />
+                      <Lightbulb className="w-3.5 h-3.5" />
                       <span>{showBestMove ? 'Hide best move' : 'Show best move'}</span>
                     </button>
 
                     {showBestMove && hintSuggestion && (
-                      <div className="rounded-lg bg-[#14171B] border border-white/8 p-3 text-xs leading-relaxed">
-                        <div className="flex items-center justify-between mb-1">
+                      <div className="rounded-md bg-[#14171B] border border-white/8 p-2 text-[11px] leading-snug">
+                        <div className="flex items-center justify-between mb-0.5">
                           <span className="font-mono-tabular font-semibold text-[#6EE7B7]">
                             Best: {hintSuggestion.san}
                           </span>
-                          <span className="font-mono-tabular text-[#9AA0A6]">
-                            depth {hintSuggestion.depth}
+                          <span className="font-mono-tabular text-[10px] text-[#9AA0A6]">
+                            d{hintSuggestion.depth}
                           </span>
                         </div>
                         <p className="text-[#CFCAC0]">{hintSuggestion.explanation}</p>
                         {hintSuggestion.pv.length > 1 && (
-                          <div className="mt-2 pt-2 border-t border-white/6 font-mono-tabular text-[11px] text-[#9AA0A6]">
-                            Line: {hintSuggestion.pv.join(' ')}
+                          <div className="mt-1.5 pt-1.5 border-t border-white/6 font-mono-tabular text-[10px] text-[#9AA0A6] truncate">
+                            {hintSuggestion.pv.join(' ')}
                           </div>
                         )}
                       </div>
                     )}
 
                     {mode === 'computer' && (
-                      <div className="pt-1 border-t border-white/6 space-y-2">
+                      <div className="pt-1 border-t border-white/6 space-y-1.5">
                         <button
                           type="button"
                           onClick={() => setAnalyzeLastEnabled((v) => !v)}
-                          className="w-full flex items-center justify-between text-xs text-[#9AA0A6] hover:text-[#F1ECE2]"
+                          className="w-full flex items-center justify-between text-[11px] text-[#9AA0A6] hover:text-[#F1ECE2]"
                         >
                           <span>Analyze last move</span>
                           <span className="font-mono-tabular text-[#D4A34A]">
@@ -1462,8 +1514,8 @@ export default function App() {
                         </button>
 
                         {analyzeLastEnabled && lastAnalysis && (
-                          <div className="rounded-lg bg-[#14171B] border border-white/8 p-3 text-xs">
-                            <div className="flex items-center justify-between mb-1">
+                          <div className="rounded-md bg-[#14171B] border border-white/8 p-2 text-[11px]">
+                            <div className="flex items-center justify-between mb-0.5">
                               <span className="font-mono-tabular font-semibold text-[#F1ECE2]">
                                 {lastAnalysis.playedSan}
                               </span>
@@ -1474,7 +1526,7 @@ export default function App() {
                                 {QUALITY_LABELS[lastAnalysis.quality].label}
                               </span>
                             </div>
-                            <p className="text-[#9AA0A6] leading-relaxed">{lastAnalysis.summary}</p>
+                            <p className="text-[#9AA0A6] leading-snug">{lastAnalysis.summary}</p>
                           </div>
                         )}
                       </div>
@@ -1482,11 +1534,11 @@ export default function App() {
                   </div>
                 )}
 
-                {/* Move History (SAN) */}
-                <div className="rounded-xl bg-[#1B1F25] border border-white/10 overflow-hidden flex flex-col">
-                  <div className="flex items-center justify-between px-4 py-3 border-b border-white/8">
-                    <span className="text-xs font-semibold text-[#C5C0B6]">Moves</span>
-                    <div className="flex items-center gap-1">
+                {/* Compact Move History (SAN) */}
+                <div className="rounded-lg bg-[#1B1F25] border border-white/10 overflow-hidden flex flex-col">
+                  <div className="flex items-center justify-between px-3 py-1.5 border-b border-white/8">
+                    <span className="text-[11px] font-semibold text-[#C5C0B6]">Moves</span>
+                    <div className="flex items-center gap-0.5">
                       <button
                         type="button"
                         aria-label="Previous move"
@@ -1496,9 +1548,9 @@ export default function App() {
                             prev === null ? Math.max(0, moves.length - 1) : Math.max(0, prev - 1),
                           );
                         }}
-                        className="w-7 h-7 rounded hover:bg-white/8 disabled:opacity-35 flex items-center justify-center text-[#C5C0B6]"
+                        className="w-6 h-6 rounded hover:bg-white/8 disabled:opacity-35 flex items-center justify-center text-[#C5C0B6]"
                       >
-                        <ChevronLeft className="w-4 h-4" />
+                        <ChevronLeft className="w-3.5 h-3.5" />
                       </button>
                       <button
                         type="button"
@@ -1510,22 +1562,22 @@ export default function App() {
                             return prev + 1 >= moves.length ? null : prev + 1;
                           });
                         }}
-                        className="w-7 h-7 rounded hover:bg-white/8 disabled:opacity-35 flex items-center justify-center text-[#C5C0B6]"
+                        className="w-6 h-6 rounded hover:bg-white/8 disabled:opacity-35 flex items-center justify-center text-[#C5C0B6]"
                       >
-                        <ChevronRight className="w-4 h-4" />
+                        <ChevronRight className="w-3.5 h-3.5" />
                       </button>
                     </div>
                   </div>
 
-                  <div className="max-h-[300px] overflow-y-auto px-3 py-2">
+                  <div className="max-h-[160px] md:max-h-[190px] overflow-y-auto px-2 py-1.5">
                     {movePairs.length === 0 ? (
-                      <div className="text-xs text-[#6E747C] text-center py-6">
+                      <div className="text-[11px] text-[#6E747C] text-center py-3">
                         No moves yet
                       </div>
                     ) : (
-                      <div className="space-y-0.5 font-mono-tabular text-xs">
+                      <div className="space-y-0.5 font-mono-tabular text-[11px]">
                         {movePairs.map((pair) => (
-                          <div key={pair.num} className="grid grid-cols-[28px_1fr_1fr] items-center gap-1">
+                          <div key={pair.num} className="grid grid-cols-[24px_1fr_1fr] items-center gap-0.5">
                             <span className="text-[#6E747C] text-right pr-1">{pair.num}.</span>
                             {pair.white ? (
                               <button
@@ -1535,7 +1587,7 @@ export default function App() {
                                     pair.white!.ply === moves.length ? null : pair.white!.ply,
                                   )
                                 }
-                                className={`text-left px-2 py-1 rounded transition-colors ${
+                                className={`text-left px-1.5 py-0.5 rounded transition-colors ${
                                   (reviewPly === null && pair.white.ply === moves.length) ||
                                   reviewPly === pair.white.ply
                                     ? 'bg-[#D4A34A]/22 text-[#F0C451] font-semibold'
@@ -1555,7 +1607,7 @@ export default function App() {
                                     pair.black!.ply === moves.length ? null : pair.black!.ply,
                                   )
                                 }
-                                className={`text-left px-2 py-1 rounded transition-colors ${
+                                className={`text-left px-1.5 py-0.5 rounded transition-colors ${
                                   (reviewPly === null && pair.black.ply === moves.length) ||
                                   reviewPly === pair.black.ply
                                     ? 'bg-[#D4A34A]/22 text-[#F0C451] font-semibold'
@@ -1574,19 +1626,19 @@ export default function App() {
                   </div>
 
                   {status === 'ended' && !showEndModal && (
-                    <div className="border-t border-white/8 p-3 flex items-center gap-2">
+                    <div className="border-t border-white/8 p-2 flex items-center gap-1.5">
                       <button
                         type="button"
                         onClick={handleRematch}
-                        className="flex-1 h-9 rounded-lg bg-[#D4A34A] text-[#14171B] text-xs font-semibold flex items-center justify-center gap-1.5"
+                        className="flex-1 h-8 rounded-md bg-[#D4A34A] text-[#14171B] text-[11px] font-semibold flex items-center justify-center gap-1"
                       >
-                        <RotateCcw className="w-3.5 h-3.5" />
+                        <RotateCcw className="w-3 h-3" />
                         <span>Rematch</span>
                       </button>
                       <button
                         type="button"
                         onClick={returnToLobby}
-                        className="h-9 px-3 rounded-lg bg-white/8 text-[#F1ECE2] text-xs font-medium"
+                        className="h-8 px-2.5 rounded-md bg-white/8 text-[#F1ECE2] text-[11px] font-medium"
                       >
                         Lobby
                       </button>
@@ -1595,8 +1647,8 @@ export default function App() {
                 </div>
 
                 {isTvMode && (
-                  <div className="rounded-xl bg-[#1B1F25] border border-white/8 px-4 py-3 text-xs text-[#9AA0A6] leading-relaxed">
-                    Remote controls: Arrows move focus ring · Enter picks up & moves · Esc cancels selection.
+                  <div className="rounded-lg bg-[#1B1F25] border border-white/8 px-2.5 py-2 text-[10px] text-[#9AA0A6] leading-snug">
+                    Arrows: move · Enter: select · Esc: cancel
                   </div>
                 )}
               </div>
