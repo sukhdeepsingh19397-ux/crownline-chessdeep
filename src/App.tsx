@@ -581,7 +581,7 @@ export default function App() {
 
       // Synchronous fallback for older Android TV WebViews
       applyBestMove(computeEngineBestMove(fen, difficulty, budgetMs));
-    }, 280);
+    }, 900);
 
     return () => {
       cancelled = true;
@@ -683,11 +683,13 @@ export default function App() {
         );
       }
 
-      if (mode === 'local' && flipLocalEachTurn) {
-        setOrientation(chess.turn() as PlayerColor);
-      }
-
       const endRes = resolveResultFromChess(chess);
+      if (mode === 'local' && flipLocalEachTurn && !endRes) {
+        const nextTurn = chess.turn() as PlayerColor;
+        window.setTimeout(() => {
+          setOrientation(nextTurn);
+        }, 680);
+      }
       triggerSoundForMove(executed.san, executed.captured, Boolean(endRes));
       if (endRes) {
         setStatus('ended');

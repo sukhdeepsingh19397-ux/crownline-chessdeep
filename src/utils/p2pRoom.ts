@@ -1,4 +1,3 @@
-import { Peer, type DataConnection } from 'peerjs';
 import { Chess } from 'chess.js';
 import type {
   ClientWsMessage,
@@ -14,28 +13,15 @@ import type {
 import { TIME_CONTROLS } from '../shared/types.ts';
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-const PEER_PREFIX = 'crownline-chess-v1-';
+const TOPIC_PREFIX = 'crownline-chess/v2/';
 
-const ICE_SERVERS: RTCIceServer[] = [
-  { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
-  { urls: 'stun:stun2.l.google.com:19302' },
-  { urls: 'stun:stun.cloudflare.com:3478' },
-  {
-    urls: ['turn:eu-0.turn.peerjs.com:3478', 'turn:us-0.turn.peerjs.com:3478'],
-    username: 'peerjs',
-    credential: 'peerjsp',
-  },
+// Public, free, zero-login WSS (port 443) MQTT brokers.
+// Works on Vercel, Netlify, APK, Android TV, iPhone Safari, mobile 4G/5G & restrictive Wi-Fi
+// with NO WebRTC, NO UDP, NO STUN/TURN, NO API key, and NO backend server needed.
+const RELAY_BROKERS = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
 ];
-
-const PEER_OPTIONS = {
-  host: '0.peerjs.com',
-  port: 443,
-  secure: true,
-  path: '/',
-  debug: 0,
-  config: { iceServers: ICE_SERVERS },
-};
 
 export function generateRoomCode(): string {
   const bytes = new Uint8Array(6);
@@ -72,16 +58,341 @@ function resolveEndResult(chess: Chess): { winner: PlayerColor | 'draw'; reason:
   return null;
 }
 
+// ---------------------------------------------------------------------------
+// Minimal, zero-dependency MQTT 3.1.1 over WebSocket client (QoS 0, UTF-8)
+// ---------------------------------------------------------------------------
+const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+
+function encodeRemainingLength(len: number): number[] {
+  const out: number[] = [];
+  let x = len;
+  do {
+    let encodedByte = x % 128;
+    x = Math.floor(x / 128);
+    if (x > 0) encodedByte |= 128;
+    out.push(encodedByte);
+  } while (x > 0);
+  return out;
+}
+
+function encodeUtf8String(str: string): Uint8Array {
+  const bytes = textEncoder.encode(str);
+  const out = new Uint8Array(2 + bytes.length);
+  out[0] = (bytes.length >> 8) & 0xff;
+  out[1] = bytes.length & 0xff;
+  out.set(bytes, 2);
+  return out;
+}
+
+function buildPacket(headerByte: number, payloadParts: Uint8Array[]): Uint8Array<ArrayBuffer> {
+  let totalLen = 0;
+  for (const p of payloadParts) totalLen += p.length;
+  const remLen = encodeRemainingLength(totalLen);
+  const buffer = new ArrayBuffer(1 + remLen.length + totalLen);
+  const out = new Uint8Array(buffer);
+  out[0] = headerByte;
+  out.set(remLen, 1);
+  let offset = 1 + remLen.length;
+  for (const p of payloadParts) {
+    out.set(p, offset);
+    offset += p.length;
+  }
+  return out;
+}
+
+function buildConnectPacket(clientId: string): Uint8Array<ArrayBuffer> {
+  const protoName = encodeUtf8String('MQTT');
+  const variableHeader = new Uint8Array(protoName.length + 4);
+  variableHeader.set(protoName, 0);
+  variableHeader[protoName.length] = 4; // Protocol Level 4 (MQTT 3.1.1)
+  variableHeader[protoName.length + 1] = 0x02; // Clean session
+  variableHeader[protoName.length + 2] = 0x00; // Keep alive MSB
+  variableHeader[protoName.length + 3] = 0x3c; // Keep alive 60s
+  return buildPacket(0x10, [variableHeader, encodeUtf8String(clientId)]);
+}
+
+function buildSubscribePacket(packetId: number, topic: string): Uint8Array<ArrayBuffer> {
+  const idBytes = new Uint8Array([(packetId >> 8) & 0xff, packetId & 0xff]);
+  const topicBytes = encodeUtf8String(topic);
+  const qos = new Uint8Array([0]);
+  return buildPacket(0x82, [idBytes, topicBytes, qos]);
+}
+
+function buildPublishPacket(topic: string, message: string): Uint8Array<ArrayBuffer> {
+  const topicBytes = encodeUtf8String(topic);
+  const msgBytes = textEncoder.encode(message);
+  return buildPacket(0x30, [topicBytes, msgBytes]);
+}
+
+function buildPingPacket(): Uint8Array<ArrayBuffer> {
+  const buf = new ArrayBuffer(2);
+  const out = new Uint8Array(buf);
+  out[0] = 0xc0;
+  out[1] = 0x00;
+  return out;
+}
+
+interface ParsedPublish {
+  topic: string;
+  payload: string;
+}
+
+function parseMqttBuffer(buf: Uint8Array): { packets: Array<{ type: number; publish?: ParsedPublish }>; rest: Uint8Array } {
+  const packets: Array<{ type: number; publish?: ParsedPublish }> = [];
+  let offset = 0;
+
+  while (offset < buf.length) {
+    if (offset + 2 > buf.length) break;
+    const header = buf[offset];
+    const type = header >> 4;
+
+    let multiplier = 1;
+    let remainingLength = 0;
+    let lenBytes = 0;
+    let complete = false;
+    while (offset + 1 + lenBytes < buf.length) {
+      const encodedByte = buf[offset + 1 + lenBytes];
+      remainingLength += (encodedByte & 127) * multiplier;
+      multiplier *= 128;
+      lenBytes++;
+      if ((encodedByte & 128) === 0) {
+        complete = true;
+        break;
+      }
+      if (lenBytes > 4) {
+        return { packets, rest: new Uint8Array(0) };
+      }
+    }
+    if (!complete) break;
+
+    const packetStart = offset + 1 + lenBytes;
+    const packetEnd = packetStart + remainingLength;
+    if (packetEnd > buf.length) break;
+
+    if (type === 3) {
+      // PUBLISH
+      if (packetStart + 2 <= packetEnd) {
+        const topicLen = (buf[packetStart] << 8) | buf[packetStart + 1];
+        const topicStart = packetStart + 2;
+        const topicEnd = topicStart + topicLen;
+        if (topicEnd <= packetEnd) {
+          const qos = (header >> 1) & 0x03;
+          const payloadStart = topicEnd + (qos > 0 ? 2 : 0);
+          if (payloadStart <= packetEnd) {
+            const topic = textDecoder.decode(buf.subarray(topicStart, topicEnd));
+            const payload = textDecoder.decode(buf.subarray(payloadStart, packetEnd));
+            packets.push({ type, publish: { topic, payload } });
+          }
+        }
+      }
+    } else {
+      packets.push({ type });
+    }
+
+    offset = packetEnd;
+  }
+
+  return { packets, rest: buf.subarray(offset) };
+}
+
+class MqttWsClient {
+  public readonly brokerUrl: string;
+  private ws: WebSocket | null = null;
+  private buf: Uint8Array = new Uint8Array(0);
+  private pingTimer: number | null = null;
+  private packetId = 1;
+  private closed = false;
+  private onPublish: (topic: string, payload: string) => void;
+  private onDisconnect?: () => void;
+
+  constructor(opts: {
+    brokerUrl: string;
+    onPublish: (topic: string, payload: string) => void;
+    onDisconnect?: () => void;
+  }) {
+    this.brokerUrl = opts.brokerUrl;
+    this.onPublish = opts.onPublish;
+    this.onDisconnect = opts.onDisconnect;
+  }
+
+  public connect(subscribeTopics: string[], timeoutMs = 6500): Promise<void> {
+    return new Promise((resolve, reject) => {
+      if (this.closed) {
+        reject(new Error('Cancelled'));
+        return;
+      }
+
+      let settled = false;
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(this.brokerUrl, ['mqtt']);
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error('WebSocket unavailable'));
+        return;
+      }
+      ws.binaryType = 'arraybuffer';
+      this.ws = ws;
+
+      const timer = window.setTimeout(() => {
+        if (!settled) {
+          settled = true;
+          this.close();
+          reject(new Error('Relay connection timed out.'));
+        }
+      }, timeoutMs);
+
+      ws.onopen = () => {
+        if (this.closed) {
+          ws.close();
+          return;
+        }
+        const clientId = `crw_${makeToken().replace(/[^a-zA-Z0-9]/g, '').slice(0, 18)}`;
+        ws.send(buildConnectPacket(clientId));
+      };
+
+      ws.onmessage = (event) => {
+        const chunk =
+          event.data instanceof ArrayBuffer
+            ? new Uint8Array(event.data)
+            : new Uint8Array(0);
+        if (chunk.length === 0) return;
+
+        const merged = new Uint8Array(this.buf.length + chunk.length);
+        merged.set(this.buf, 0);
+        merged.set(chunk, this.buf.length);
+        const parsed = parseMqttBuffer(merged);
+        this.buf = parsed.rest;
+
+        let pendingSubs = 0;
+        for (const pkt of parsed.packets) {
+          if (pkt.type === 2) {
+            // CONNACK -> subscribe to all topics and wait for SUBACK
+            pendingSubs = subscribeTopics.length;
+            if (pendingSubs === 0) {
+              if (!settled) {
+                settled = true;
+                window.clearTimeout(timer);
+                this.startKeepAlive();
+                resolve();
+              }
+            } else {
+              for (const topic of subscribeTopics) {
+                this.ws?.send(buildSubscribePacket(this.packetId++, topic));
+              }
+              window.setTimeout(() => {
+                if (!settled) {
+                  settled = true;
+                  window.clearTimeout(timer);
+                  this.startKeepAlive();
+                  resolve();
+                }
+              }, 600);
+            }
+          } else if (pkt.type === 9) {
+            // SUBACK
+            if (!settled) {
+              pendingSubs = Math.max(0, pendingSubs - 1);
+              if (pendingSubs === 0) {
+                settled = true;
+                window.clearTimeout(timer);
+                this.startKeepAlive();
+                resolve();
+              }
+            }
+          } else if (pkt.type === 3 && pkt.publish) {
+            this.onPublish(pkt.publish.topic, pkt.publish.payload);
+          }
+        }
+      };
+
+      ws.onerror = () => {
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timer);
+          this.close();
+          reject(new Error('Could not reach live room relay.'));
+        }
+      };
+
+      ws.onclose = () => {
+        if (this.pingTimer) {
+          window.clearInterval(this.pingTimer);
+          this.pingTimer = null;
+        }
+        if (!settled) {
+          settled = true;
+          window.clearTimeout(timer);
+          reject(new Error('Live room connection closed.'));
+        } else if (!this.closed && this.onDisconnect) {
+          this.onDisconnect();
+        }
+      };
+    });
+  }
+
+  private startKeepAlive() {
+    if (this.pingTimer) window.clearInterval(this.pingTimer);
+    this.pingTimer = window.setInterval(() => {
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        try {
+          this.ws.send(buildPingPacket());
+        } catch {
+          // ignore
+        }
+      }
+    }, 25000);
+  }
+
+  public publish(topic: string, data: unknown) {
+    if (this.ws?.readyState === WebSocket.OPEN) {
+      try {
+        const str = JSON.stringify(data);
+        this.ws.send(buildPublishPacket(topic, str));
+      } catch {
+        // ignore transient send error
+      }
+    }
+  }
+
+  public close() {
+    this.closed = true;
+    if (this.pingTimer) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.ws) {
+      const s = this.ws;
+      this.ws = null;
+      s.onopen = null;
+      s.onmessage = null;
+      s.onerror = null;
+      s.onclose = null;
+      try {
+        s.close();
+      } catch {
+        // ignore
+      }
+    }
+  }
+}
+
+type RelayEnvelope =
+  | { kind: 'client'; target?: string; sender: string; msg: ClientWsMessage }
+  | { kind: 'server'; target?: string; msg: ServerWsMessage };
+
 /**
  * Serverless Host Engine (runs right inside the creator's browser / APK).
- * Works on Vercel, Netlify, mobile browsers, PC, and Android TV with ZERO login or backend.
+ * Uses dual free WSS MQTT relays (port 443 HTTPS/WebSocket) so ANYONE on
+ * Vercel, Netlify, mobile 4G/5G, PC browser, or Android TV APK can create
+ * and play private rooms with ZERO email, login, WebRTC, or backend needed.
  */
 export class P2PRoomHost {
   public code: string;
   public readonly hostColor: PlayerColor;
   public readonly hostToken: string;
 
-  private peer: Peer | null = null;
+  private relay: MqttWsClient | null = null;
   private chess = new Chess();
   private status: GameStatus = 'waiting';
   private moves: MoveRecord[] = [];
@@ -95,7 +406,6 @@ export class P2PRoomHost {
   private seatTokens: { w: string | null; b: string | null } = { w: null, b: null };
   private seatNames: { w: string; b: string } = { w: 'White', b: 'Black' };
   private seatConnected: { w: boolean; b: boolean } = { w: false, b: false };
-  private conns = new Map<DataConnection, { role: PlayerColor | 'spectator'; token?: string }>();
   private clockInterval: number | null = null;
   private tickCounter = 0;
   private onServerMessage: (msg: ServerWsMessage) => void;
@@ -120,107 +430,90 @@ export class P2PRoomHost {
     this.onServerMessage = opts.onMessage;
   }
 
-  public start(attempt = 0): Promise<PublicRoomState> {
-    return new Promise((resolve, reject) => {
-      if (this.destroyed) {
-        reject(new Error('Room cancelled.'));
-        return;
-      }
-
-      const peerId = `${PEER_PREFIX}${this.code}`;
-      let peer: Peer;
-      try {
-        peer = new Peer(peerId, PEER_OPTIONS);
-      } catch (err) {
-        reject(new Error(`Unable to start multiplayer room (${err instanceof Error ? err.message : 'browser error'}).`));
-        return;
-      }
-      this.peer = peer;
-      let settled = false;
-
-      const timeout = window.setTimeout(() => {
-        if (!settled) {
-          settled = true;
-          try {
-            peer.destroy();
-          } catch {
-            // ignore
-          }
-          reject(new Error('Connection timed out. Please check internet and try again.'));
-        }
-      }, 15000);
-
-      peer.on('open', () => {
-        if (settled) return;
-        settled = true;
-        window.clearTimeout(timeout);
-        this.startClockLoop();
-        resolve(this.toPublicState());
-      });
-
-      peer.on('connection', (conn) => {
-        this.attachConnection(conn);
-      });
-
-      peer.on('disconnected', () => {
-        if (!this.destroyed && peer && !peer.destroyed) {
-          try {
-            peer.reconnect();
-          } catch {
-            // ignore
-          }
-        }
-      });
-
-      peer.on('error', (err) => {
-        if (!settled) {
-          window.clearTimeout(timeout);
-          if (err.type === 'unavailable-id' && attempt < 4) {
-            settled = true;
-            try {
-              peer.destroy();
-            } catch {
-              // ignore
-            }
-            this.code = generateRoomCode();
-            this.start(attempt + 1).then(resolve, reject);
-            return;
-          }
-          settled = true;
-          reject(
-            new Error(
-              err.type === 'browser-incompatible'
-                ? 'This browser does not support live room connections. Please update your browser or Chrome.'
-                : `Could not open private room (${err.type || 'network'}). Check your internet and try again.`,
-            ),
-          );
-        }
-      });
-    });
+  private get c2sTopic(): string {
+    return `${TOPIC_PREFIX}${this.code}/c2s`;
   }
 
-  private attachConnection(conn: DataConnection) {
-    conn.on('data', (raw) => {
-      let msg: ClientWsMessage;
-      try {
-        msg = typeof raw === 'string' ? (JSON.parse(raw) as ClientWsMessage) : (raw as ClientWsMessage);
-      } catch {
-        return;
-      }
-      this.handleClientMessage(msg, conn);
-    });
+  private get s2cTopic(): string {
+    return `${TOPIC_PREFIX}${this.code}/s2c`;
+  }
 
-    conn.on('close', () => {
-      const meta = this.conns.get(conn);
-      this.conns.delete(conn);
-      if (meta && (meta.role === 'w' || meta.role === 'b')) {
-        const stillOpen = Array.from(this.conns.values()).some((m) => m.role === meta.role);
-        if (!stillOpen && meta.role !== this.hostColor) {
-          this.seatConnected[meta.role] = false;
-          this.broadcastState();
+  public async start(): Promise<PublicRoomState> {
+    if (this.destroyed) throw new Error('Room cancelled.');
+
+    let lastErr: unknown = null;
+    for (const brokerUrl of RELAY_BROKERS) {
+      if (this.destroyed) throw new Error('Room cancelled.');
+      const client = new MqttWsClient({
+        brokerUrl,
+        onPublish: (_topic, payload) => {
+          this.onRelayPayload(payload);
+        },
+        onDisconnect: () => {
+          if (!this.destroyed) {
+            void this.reconnect(brokerUrl);
+          }
+        },
+      });
+      try {
+        await client.connect([this.c2sTopic], 6500);
+        if (this.destroyed) {
+          client.close();
+          throw new Error('Room cancelled.');
         }
+        this.relay = client;
+        this.startClockLoop();
+        return this.toPublicState();
+      } catch (err) {
+        lastErr = err;
+        client.close();
       }
-    });
+    }
+
+    throw new Error(
+      lastErr instanceof Error
+        ? `Could not open private room: ${lastErr.message}`
+        : 'Could not open private room. Please check your internet connection.',
+    );
+  }
+
+  private async reconnect(preferredBroker: string) {
+    if (this.destroyed) return;
+    const order = [preferredBroker, ...RELAY_BROKERS.filter((b) => b !== preferredBroker)];
+    for (const brokerUrl of order) {
+      if (this.destroyed) return;
+      const client = new MqttWsClient({
+        brokerUrl,
+        onPublish: (_topic, payload) => this.onRelayPayload(payload),
+        onDisconnect: () => {
+          if (!this.destroyed) void this.reconnect(brokerUrl);
+        },
+      });
+      try {
+        await client.connect([this.c2sTopic], 6500);
+        if (this.destroyed) {
+          client.close();
+          return;
+        }
+        this.relay?.close();
+        this.relay = client;
+        this.broadcastState();
+        return;
+      } catch {
+        client.close();
+      }
+    }
+  }
+
+  private onRelayPayload(raw: string) {
+    let env: RelayEnvelope;
+    try {
+      env = JSON.parse(raw) as RelayEnvelope;
+    } catch {
+      return;
+    }
+    if (env.kind !== 'client' || !env.msg) return;
+    this.handleClientMessage(env.msg, env.sender);
   }
 
   private startClockLoop() {
@@ -287,20 +580,17 @@ export class P2PRoomHost {
     };
   }
 
-  private sendTo(conn: DataConnection, msg: ServerWsMessage) {
-    if (conn.open) {
-      try {
-        conn.send(msg);
-      } catch {
-        // ignore dropped peer
-      }
-    }
+  private sendToSender(senderId: string, msg: ServerWsMessage) {
+    if (!this.relay) return;
+    const env: RelayEnvelope = { kind: 'server', target: senderId, msg };
+    this.relay.publish(this.s2cTopic, env);
   }
 
   private broadcast(msg: ServerWsMessage) {
     this.onServerMessage(msg);
-    for (const conn of this.conns.keys()) {
-      this.sendTo(conn, msg);
+    if (this.relay) {
+      const env: RelayEnvelope = { kind: 'server', msg };
+      this.relay.publish(this.s2cTopic, env);
     }
   }
 
@@ -318,40 +608,40 @@ export class P2PRoomHost {
     this.handleClientMessage(msg, null);
   }
 
-  private handleClientMessage(msg: ClientWsMessage, conn: DataConnection | null) {
+  private handleClientMessage(msg: ClientWsMessage, senderId: string | null) {
+    const reply = (payload: ServerWsMessage) => {
+      if (senderId) this.sendToSender(senderId, payload);
+      else this.onServerMessage(payload);
+    };
+
     switch (msg.type) {
       case 'ping': {
-        if (conn) this.sendTo(conn, { type: 'pong' });
-        else this.onServerMessage({ type: 'pong' });
+        reply({ type: 'pong' });
         break;
       }
 
       case 'hint:request': {
         if (this.status !== 'ended') {
-          const blocked: ServerWsMessage = {
+          reply({
             type: 'hint:blocked',
             code: 'HINT_BLOCKED_IN_FRIEND_GAME',
             message: 'Fair play: Hints are strictly blocked while a Friend match is active.',
-          };
-          if (conn) this.sendTo(conn, blocked);
-          else this.onServerMessage(blocked);
+          });
         }
         break;
       }
 
       case 'room:join': {
-        if (!conn) return; // host is already seated
+        if (!senderId) return; // host is already seated
         const guestColor: PlayerColor = this.hostColor === 'w' ? 'b' : 'w';
         let role: PlayerColor | 'spectator' = 'spectator';
         let tokenToReturn: string | undefined;
 
         if (msg.playerToken && this.seatTokens[guestColor] === msg.playerToken) {
-          // Reconnecting guest
           role = guestColor;
           this.seatConnected[guestColor] = true;
           tokenToReturn = msg.playerToken;
         } else if (!this.seatTokens[guestColor]) {
-          // Open guest seat -> start the game!
           const newToken = makeToken();
           this.seatTokens[guestColor] = newToken;
           this.seatNames[guestColor] = sanitizeName(msg.name, 'Friend');
@@ -364,8 +654,7 @@ export class P2PRoomHost {
           }
         }
 
-        this.conns.set(conn, { role, token: tokenToReturn });
-        this.sendTo(conn, {
+        reply({
           type: 'room:joined',
           room: this.toPublicState(),
           role,
@@ -376,11 +665,6 @@ export class P2PRoomHost {
       }
 
       case 'move:submit': {
-        const reply = (payload: ServerWsMessage) => {
-          if (conn) this.sendTo(conn, payload);
-          else this.onServerMessage(payload);
-        };
-
         const seat = this.getColorByToken(msg.playerToken);
         if (!seat) {
           reply({
@@ -497,7 +781,6 @@ export class P2PRoomHost {
         this.rematchVotes[seat] = msg.accept;
 
         if (this.rematchVotes.w && this.rematchVotes.b) {
-          // Reset board for a fresh rematch & swap seats fairly
           this.chess = new Chess();
           this.moves = [];
           this.lastMove = null;
@@ -522,27 +805,20 @@ export class P2PRoomHost {
       window.clearInterval(this.clockInterval);
       this.clockInterval = null;
     }
-    for (const conn of this.conns.keys()) {
-      try {
-        conn.close();
-      } catch {
-        // ignore
-      }
-    }
-    this.conns.clear();
-    if (this.peer) {
-      this.peer.destroy();
-      this.peer = null;
-    }
+    this.relay?.close();
+    this.relay = null;
   }
 }
 
 /**
- * Serverless Guest / Spectator client that connects directly to a Host's room code.
+ * Serverless Guest / Spectator client.
+ * Checks ALL relay brokers simultaneously so the friend automatically finds
+ * whichever relay the host opened the room on — zero login, zero backend needed.
  */
 export class P2PRoomClient {
-  private peer: Peer | null = null;
-  private conn: DataConnection | null = null;
+  private readonly senderId = makeToken();
+  private relay: MqttWsClient | null = null;
+  private code = '';
   private onMessage: (msg: ServerWsMessage) => void;
   private onClose: () => void;
   private destroyed = false;
@@ -552,107 +828,111 @@ export class P2PRoomClient {
     this.onClose = opts.onClose;
   }
 
+  private get c2sTopic(): string {
+    return `${TOPIC_PREFIX}${this.code}/c2s`;
+  }
+
+  private get s2cTopic(): string {
+    return `${TOPIC_PREFIX}${this.code}/s2c`;
+  }
+
   public connect(code: string, playerToken: string | undefined, displayName: string): Promise<void> {
+    this.code = code.toUpperCase();
     return new Promise((resolve, reject) => {
       if (this.destroyed) {
         reject(new Error('Cancelled'));
         return;
       }
 
-      let peer: Peer;
-      try {
-        peer = new Peer(PEER_OPTIONS);
-      } catch (err) {
-        reject(new Error(`Unable to join room (${err instanceof Error ? err.message : 'browser error'}).`));
-        return;
-      }
-      this.peer = peer;
       let settled = false;
+      const candidates: MqttWsClient[] = [];
 
       const timeout = window.setTimeout(() => {
         if (!settled) {
           settled = true;
-          this.destroy();
-          reject(new Error(`Room ${code} was not found or the host closed the game.`));
+          for (const c of candidates) c.close();
+          reject(new Error(`Room ${this.code} was not found or the host is offline.`));
         }
-      }, 15000);
+      }, 9500);
 
-      peer.on('open', () => {
-        const conn = peer.connect(`${PEER_PREFIX}${code}`, { reliable: true });
-        this.conn = conn;
+      for (const brokerUrl of RELAY_BROKERS) {
+        const client = new MqttWsClient({
+          brokerUrl,
+          onPublish: (_topic, payload) => {
+            let env: RelayEnvelope;
+            try {
+              env = JSON.parse(payload) as RelayEnvelope;
+            } catch {
+              return;
+            }
+            if (env.kind !== 'server' || !env.msg) return;
+            if (env.target && env.target !== this.senderId) return;
 
-        conn.on('open', () => {
-          if (settled) return;
-          settled = true;
-          window.clearTimeout(timeout);
-          this.send({
-            type: 'room:join',
-            code,
-            playerToken,
-            name: displayName,
+            // First broker that delivers a host reply wins!
+            if (!settled) {
+              settled = true;
+              window.clearTimeout(timeout);
+              this.relay = client;
+              for (const other of candidates) {
+                if (other !== client) other.close();
+              }
+              resolve();
+            }
+
+            if (this.relay === client) {
+              this.onMessage(env.msg);
+            }
+          },
+          onDisconnect: () => {
+            if (this.relay === client && !this.destroyed) {
+              this.onClose();
+            }
+          },
+        });
+        candidates.push(client);
+
+        client
+          .connect([this.s2cTopic], 6500)
+          .then(() => {
+            if (this.destroyed || (settled && this.relay !== client)) {
+              client.close();
+              return;
+            }
+            const env: RelayEnvelope = {
+              kind: 'client',
+              sender: this.senderId,
+              msg: {
+                type: 'room:join',
+                code: this.code,
+                playerToken,
+                name: displayName,
+              },
+            };
+            client.publish(this.c2sTopic, env);
+            // Retry once shortly after subscribe finishes in case broker subscribe lags 100ms
+            window.setTimeout(() => {
+              if (!settled && !this.destroyed) {
+                client.publish(this.c2sTopic, env);
+              }
+            }, 900);
+          })
+          .catch(() => {
+            client.close();
           });
-          resolve();
-        });
-
-        conn.on('data', (raw) => {
-          try {
-            const msg = typeof raw === 'string' ? (JSON.parse(raw) as ServerWsMessage) : (raw as ServerWsMessage);
-            this.onMessage(msg);
-          } catch {
-            // ignore malformed
-          }
-        });
-
-        conn.on('close', () => {
-          if (!this.destroyed) this.onClose();
-        });
-
-        conn.on('error', () => {
-          if (!settled) {
-            settled = true;
-            window.clearTimeout(timeout);
-            reject(new Error(`Could not connect to room ${code}.`));
-          }
-        });
-      });
-
-      peer.on('error', (err) => {
-        if (!settled) {
-          settled = true;
-          window.clearTimeout(timeout);
-          if (err.type === 'peer-unavailable') {
-            reject(new Error(`Room ${code} was not found or the host is offline.`));
-          } else {
-            reject(new Error(`Could not join room ${code}. Please check your internet.`));
-          }
-        }
-      });
+      }
     });
   }
 
   public send(msg: ClientWsMessage) {
-    if (this.conn && this.conn.open) {
-      try {
-        this.conn.send(msg);
-      } catch {
-        // ignore
-      }
+    if (this.relay) {
+      const env: RelayEnvelope = { kind: 'client', sender: this.senderId, msg };
+      this.relay.publish(this.c2sTopic, env);
     }
   }
 
   public destroy() {
     this.destroyed = true;
-    if (this.conn) {
-      try {
-        this.conn.close();
-      } catch {
-        // ignore
-      }
-      this.conn = null;
-    }
-    if (this.peer) {
-      this.peer.destroy();
-      this.peer = null;
-    }
+    this.relay?.close();
+    this.relay = null;
   }
 }

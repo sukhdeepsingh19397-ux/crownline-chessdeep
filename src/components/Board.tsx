@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type Square, type PieceSymbol, type Color } from 'chess.js';
 import type { BoardTheme, EngineMoveSuggestion, PlayerColor, PromotionPiece } from '../shared/types.ts';
 import { ChessPiece } from './ChessPiece.tsx';
@@ -75,6 +75,27 @@ interface BoardProps {
   /** Externally controlled selection for D-pad navigation */
   externalSelected?: string | null;
   onSelectChange?: (square: string | null) => void;
+  /** Duration in ms for smooth piece slide animation (default 560ms) */
+  moveAnimationMs?: number;
+}
+
+interface AnimatedPiece {
+  key: string;
+  toSquare: string;
+  type: PieceSymbol;
+  color: Color;
+  fromCol: number;
+  fromRow: number;
+  toCol: number;
+  toRow: number;
+}
+
+interface FadingCapture {
+  key: string;
+  type: PieceSymbol;
+  color: Color;
+  col: number;
+  row: number;
 }
 
 function squareToCoords(square: string, flipped: boolean): { col: number; row: number } {
@@ -97,11 +118,19 @@ export function Board({
   onSquareFocus,
   externalSelected,
   onSelectChange,
+  moveAnimationMs = 560,
 }: BoardProps) {
   const [internalSelected, setInternalSelected] = useState<string | null>(null);
   const [dragFrom, setDragFrom] = useState<string | null>(null);
   const [dragOver, setDragOver] = useState<string | null>(null);
   const [pendingPromotion, setPendingPromotion] = useState<PendingPromotion | null>(null);
+  const [animPieces, setAnimPieces] = useState<AnimatedPiece[]>([]);
+  const [fadingCaptures, setFadingCaptures] = useState<FadingCapture[]>([]);
+  const [animStarted, setAnimStarted] = useState(false);
+  const [pulseSquare, setPulseSquare] = useState<string | null>(null);
+  const prevFenRef = useRef<string>(fen);
+  const animTimerRef = useRef<number | null>(null);
+  const animSeqRef = useRef(0);
 
   const selectedSquare = externalSelected !== undefined ? externalSelected : internalSelected;
   const setSelectedSquare = (sq: string | null) => {
@@ -129,6 +158,128 @@ export function Board({
     }
     return { chess: c, boardGrid: grid, checkSquare: kingSq };
   }, [fen]);
+
+  // Smooth piece sliding animation whenever a move updates the board
+  useEffect(() => {
+    const prevFen = prevFenRef.current;
+    prevFenRef.current = fen;
+
+    if (!lastMove || prevFen === fen || moveAnimationMs <= 0) {
+      return;
+    }
+
+    let prevChess: Chess;
+    try {
+      prevChess = new Chess(prevFen);
+    } catch {
+      return;
+    }
+
+    const movedPrev = prevChess.get(lastMove.from as Square);
+    const movedNow = chess.get(lastMove.to as Square);
+    if (!movedPrev || !movedNow) return;
+
+    const seq = ++animSeqRef.current;
+    const fromC = squareToCoords(lastMove.from, flipped);
+    const toC = squareToCoords(lastMove.to, flipped);
+
+    const nextAnims: AnimatedPiece[] = [
+      {
+        key: `${seq}-main`,
+        toSquare: lastMove.to,
+        type: movedNow.type,
+        color: movedNow.color,
+        fromCol: fromC.col,
+        fromRow: fromC.row,
+        toCol: toC.col,
+        toRow: toC.row,
+      },
+    ];
+
+    // Also animate rook smoothly on castling
+    if (movedPrev.type === 'k' && Math.abs(lastMove.from.charCodeAt(0) - lastMove.to.charCodeAt(0)) === 2) {
+      const rank = lastMove.from[1];
+      const isKingside = lastMove.to[0] === 'g';
+      const rookFrom = `${isKingside ? 'h' : 'a'}${rank}`;
+      const rookTo = `${isKingside ? 'f' : 'd'}${rank}`;
+      const rookNow = chess.get(rookTo as Square);
+      if (rookNow) {
+        const rFromC = squareToCoords(rookFrom, flipped);
+        const rToC = squareToCoords(rookTo, flipped);
+        nextAnims.push({
+          key: `${seq}-rook`,
+          toSquare: rookTo,
+          type: rookNow.type,
+          color: rookNow.color,
+          fromCol: rFromC.col,
+          fromRow: rFromC.row,
+          toCol: rToC.col,
+          toRow: rToC.row,
+        });
+      }
+    }
+
+    // Fade out captured piece (normal capture or en passant)
+    const nextFades: FadingCapture[] = [];
+    const capturedTarget = prevChess.get(lastMove.to as Square);
+    if (capturedTarget) {
+      nextFades.push({
+        key: `${seq}-cap`,
+        type: capturedTarget.type,
+        color: capturedTarget.color,
+        col: toC.col,
+        row: toC.row,
+      });
+    } else if (movedPrev.type === 'p' && lastMove.from[0] !== lastMove.to[0]) {
+      // En passant captured pawn sits on destination file, origin rank
+      const epSq = `${lastMove.to[0]}${lastMove.from[1]}` as Square;
+      const epPiece = prevChess.get(epSq);
+      if (epPiece) {
+        const epC = squareToCoords(epSq, flipped);
+        nextFades.push({
+          key: `${seq}-ep`,
+          type: epPiece.type,
+          color: epPiece.color,
+          col: epC.col,
+          row: epC.row,
+        });
+      }
+    }
+
+    if (animTimerRef.current) window.clearTimeout(animTimerRef.current);
+    setAnimStarted(false);
+    setAnimPieces(nextAnims);
+    setFadingCaptures(nextFades);
+    setPulseSquare(lastMove.to);
+
+    const raf1 = window.requestAnimationFrame(() => {
+      const raf2 = window.requestAnimationFrame(() => {
+        setAnimStarted(true);
+      });
+      animTimerRef.current = window.setTimeout(() => {
+        window.cancelAnimationFrame(raf2);
+        setAnimPieces([]);
+        setFadingCaptures([]);
+        setPulseSquare(null);
+        animTimerRef.current = null;
+      }, moveAnimationMs + 60);
+    });
+
+    return () => {
+      window.cancelAnimationFrame(raf1);
+    };
+  }, [fen, lastMove, flipped, chess, moveAnimationMs]);
+
+  useEffect(() => {
+    return () => {
+      if (animTimerRef.current) window.clearTimeout(animTimerRef.current);
+    };
+  }, []);
+
+  const hiddenAnimatedSquares = useMemo(
+    () => new Set(animPieces.map((a) => a.toSquare)),
+    [animPieces],
+  );
 
   const legalTargets = useMemo(() => {
     const map = new Map<string, { isCapture: boolean; isPromotion: boolean }>();
@@ -361,8 +512,19 @@ export function Board({
                   />
                 )}
 
+                {/* Subtle landing highlight ring while a piece finishes moving */}
+                {pulseSquare === sq && (
+                  <span
+                    className="absolute inset-[4%] rounded-md pointer-events-none transition-opacity duration-500"
+                    style={{
+                      boxShadow: 'inset 0 0 0 3px rgba(240, 196, 81, 0.85)',
+                      opacity: animStarted ? 0.25 : 0.95,
+                    }}
+                  />
+                )}
+
                 {/* Chess Piece SVG */}
-                {piece && (
+                {piece && !hiddenAnimatedSquares.has(sq) && (
                   <div
                     draggable={canControlPiece(piece.color)}
                     onDragStart={(e) => handleDragStart(e, sq, piece)}
@@ -382,6 +544,55 @@ export function Board({
           }),
         )}
       </div>
+
+      {/* Captured Piece Fade-Out Overlay */}
+      {fadingCaptures.map((cap) => (
+        <div
+          key={cap.key}
+          className="absolute pointer-events-none z-10 flex items-center justify-center"
+          style={{
+            width: '12.5%',
+            height: '12.5%',
+            left: `${cap.col * 12.5}%`,
+            top: `${cap.row * 12.5}%`,
+            opacity: animStarted ? 0 : 1,
+            transform: animStarted ? 'scale(0.68)' : 'scale(1)',
+            transition: `opacity ${Math.round(moveAnimationMs * 0.72)}ms ease-out, transform ${Math.round(moveAnimationMs * 0.72)}ms ease-out`,
+          }}
+        >
+          <div className="w-[86%] h-[86%] flex items-center justify-center">
+            <ChessPiece type={cap.type} color={cap.color} />
+          </div>
+        </div>
+      ))}
+
+      {/* Smooth Sliding Piece Animation Overlay */}
+      {animPieces.map((ap) => {
+        const dxPct = (ap.toCol - ap.fromCol) * 100;
+        const dyPct = (ap.toRow - ap.fromRow) * 100;
+        return (
+          <div
+            key={ap.key}
+            className="absolute pointer-events-none z-20 flex items-center justify-center"
+            style={{
+              width: '12.5%',
+              height: '12.5%',
+              left: `${ap.fromCol * 12.5}%`,
+              top: `${ap.fromRow * 12.5}%`,
+              transform: animStarted
+                ? `translate3d(${dxPct}%, ${dyPct}%, 0)`
+                : 'translate3d(0%, 0%, 0)',
+              transition: animStarted
+                ? `transform ${moveAnimationMs}ms cubic-bezier(0.22, 1, 0.36, 1)`
+                : 'none',
+            }}
+          >
+            <div className="w-[86%] h-[86%] flex items-center justify-center drop-shadow-[0_6px_12px_rgba(0,0,0,0.42)]">
+              <ChessPiece type={ap.type} color={ap.color} />
+            </div>
+          </div>
+        );
+      })}
 
       {/* Best Move Coach SVG Arrow Overlay — strictly only rendered when hintArrow is non-null */}
       {arrowPoints && (
