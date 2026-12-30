@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Chess, type Square, type PieceSymbol, type Color } from 'chess.js';
 import type { BoardTheme, EngineMoveSuggestion, PlayerColor, PromotionPiece } from '../shared/types.ts';
 import { ChessPiece } from './ChessPiece.tsx';
@@ -129,7 +129,11 @@ export function Board({
   const [animStarted, setAnimStarted] = useState(false);
   const [pulseSquare, setPulseSquare] = useState<string | null>(null);
   const prevFenRef = useRef<string>(fen);
+  const lastAnimatedKeyRef = useRef<string>('');
+  const justDraggedRef = useRef<string | null>(null);
   const animTimerRef = useRef<number | null>(null);
+  const raf1Ref = useRef<number | null>(null);
+  const raf2Ref = useRef<number | null>(null);
   const animSeqRef = useRef(0);
 
   const selectedSquare = externalSelected !== undefined ? externalSelected : internalSelected;
@@ -159,14 +163,57 @@ export function Board({
     return { chess: c, boardGrid: grid, checkSquare: kingSq };
   }, [fen]);
 
-  // Smooth piece sliding animation whenever a move updates the board
-  useEffect(() => {
+  const cancelPendingAnim = () => {
+    if (raf1Ref.current !== null) {
+      window.cancelAnimationFrame(raf1Ref.current);
+      raf1Ref.current = null;
+    }
+    if (raf2Ref.current !== null) {
+      window.cancelAnimationFrame(raf2Ref.current);
+      raf2Ref.current = null;
+    }
+    if (animTimerRef.current !== null) {
+      window.clearTimeout(animTimerRef.current);
+      animTimerRef.current = null;
+    }
+  };
+
+  // Run before browser paint (useLayoutEffect) so the piece never flashes at the destination before sliding
+  useLayoutEffect(() => {
     const prevFen = prevFenRef.current;
     prevFenRef.current = fen;
 
-    if (!lastMove || prevFen === fen || moveAnimationMs <= 0) {
+    if (!lastMove) {
+      lastAnimatedKeyRef.current = '';
+      justDraggedRef.current = null;
+      cancelPendingAnim();
+      setAnimPieces([]);
+      setFadingCaptures([]);
+      setPulseSquare(null);
       return;
     }
+
+    if (prevFen === fen || moveAnimationMs <= 0) {
+      return;
+    }
+
+    const moveKey = `${lastMove.from}-${lastMove.to}`;
+    const animKey = `${fen}|${moveKey}`;
+    if (animKey === lastAnimatedKeyRef.current) {
+      return;
+    }
+    lastAnimatedKeyRef.current = animKey;
+
+    // Skip sliding animation when the player physically dragged the piece to the target square
+    if (justDraggedRef.current === moveKey) {
+      justDraggedRef.current = null;
+      cancelPendingAnim();
+      setAnimPieces([]);
+      setFadingCaptures([]);
+      setPulseSquare(null);
+      return;
+    }
+    justDraggedRef.current = null;
 
     let prevChess: Chess;
     try {
@@ -246,33 +293,30 @@ export function Board({
       }
     }
 
-    if (animTimerRef.current) window.clearTimeout(animTimerRef.current);
+    cancelPendingAnim();
     setAnimStarted(false);
     setAnimPieces(nextAnims);
     setFadingCaptures(nextFades);
     setPulseSquare(lastMove.to);
 
-    const raf1 = window.requestAnimationFrame(() => {
-      const raf2 = window.requestAnimationFrame(() => {
+    raf1Ref.current = window.requestAnimationFrame(() => {
+      raf1Ref.current = null;
+      raf2Ref.current = window.requestAnimationFrame(() => {
+        raf2Ref.current = null;
         setAnimStarted(true);
       });
       animTimerRef.current = window.setTimeout(() => {
-        window.cancelAnimationFrame(raf2);
+        animTimerRef.current = null;
         setAnimPieces([]);
         setFadingCaptures([]);
         setPulseSquare(null);
-        animTimerRef.current = null;
       }, moveAnimationMs + 60);
     });
-
-    return () => {
-      window.cancelAnimationFrame(raf1);
-    };
-  }, [fen, lastMove, flipped, chess, moveAnimationMs]);
+  }, [fen, lastMove?.from, lastMove?.to, flipped, chess, moveAnimationMs]);
 
   useEffect(() => {
     return () => {
-      if (animTimerRef.current) window.clearTimeout(animTimerRef.current);
+      cancelPendingAnim();
     };
   }, []);
 
@@ -359,6 +403,7 @@ export function Board({
     setDragFrom(null);
     setDragOver(null);
     if (!fromSq || fromSq === targetSq || !interactive) return;
+    justDraggedRef.current = `${fromSq}-${targetSq}`;
     executeOrPromote(fromSq, targetSq);
   };
 
@@ -659,7 +704,10 @@ export function Board({
             </div>
             <button
               type="button"
-              onClick={() => setPendingPromotion(null)}
+              onClick={() => {
+                justDraggedRef.current = null;
+                setPendingPromotion(null);
+              }}
               className="mt-4 text-xs text-[#9AA0A6] hover:text-[#F1ECE2] transition-colors px-3 py-1.5"
             >
               Cancel

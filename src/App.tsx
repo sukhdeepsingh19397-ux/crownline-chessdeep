@@ -189,6 +189,8 @@ export default function App() {
   const [engineThinking, setEngineThinking] = useState(false);
   const engineWorkerRef = useRef<Worker | null>(null);
   const engineReqIdRef = useRef(0);
+  const lastAnalysisTimerRef = useRef<number | null>(null);
+  const lastAnalysisReqIdRef = useRef(0);
 
   // Multiplayer state
   const [roomState, setRoomState] = useState<PublicRoomState | null>(null);
@@ -485,12 +487,16 @@ export default function App() {
     return () => window.clearInterval(id);
   }, [mode, status, fen, clocksMs !== null, reviewPly]);
 
-  // Cleanup background AI worker on unmount
+  // Cleanup background AI worker and pending analysis timer on unmount
   useEffect(() => {
     return () => {
       if (engineWorkerRef.current) {
         engineWorkerRef.current.terminate();
         engineWorkerRef.current = null;
+      }
+      if (lastAnalysisTimerRef.current !== null) {
+        window.clearTimeout(lastAnalysisTimerRef.current);
+        lastAnalysisTimerRef.current = null;
       }
     };
   }, []);
@@ -596,13 +602,17 @@ export default function App() {
       return;
     }
 
-    const timer = window.setTimeout(() => {
+    const evalTimer = window.setTimeout(() => {
       const chess = new Chess(displayedFen);
       const rawEval = evaluatePosition(chess);
       const mate = Math.abs(rawEval) >= 90000 ? (rawEval > 0 ? 1 : -1) : null;
       setEvalScore({ scoreCp: rawEval, mateIn: mate });
+    }, 120);
 
-      if (hintsPermitted && (showBestMove || isPostGameReview)) {
+    let hintTimer: number | null = null;
+    if (hintsPermitted && (showBestMove || isPostGameReview)) {
+      // Wait until the smooth piece slide finishes before running deeper coach search
+      hintTimer = window.setTimeout(() => {
         try {
           const hint = requestGuardedHint(displayedFen, policyContext, 'master');
           setHintSuggestion(hint);
@@ -612,12 +622,15 @@ export default function App() {
         } catch {
           setHintSuggestion(null);
         }
-      } else {
-        setHintSuggestion(null);
-      }
-    }, 120);
+      }, 720);
+    } else {
+      setHintSuggestion(null);
+    }
 
-    return () => window.clearTimeout(timer);
+    return () => {
+      window.clearTimeout(evalTimer);
+      if (hintTimer !== null) window.clearTimeout(hintTimer);
+    };
   }, [displayedFen, evalPermitted, hintsPermitted, showBestMove, isPostGameReview, status, policyContext]);
 
   // Attempt a move (works identically for drag, tap, and Android TV D-pad)
@@ -698,8 +711,16 @@ export default function App() {
       }
 
       // Compute guarded Last-Move Analysis ONLY if permitted (never in active Friend matches)
+      // Defer until after the 560ms piece glide completes so the move never stutters mid-animation
+      if (lastAnalysisTimerRef.current !== null) {
+        window.clearTimeout(lastAnalysisTimerRef.current);
+        lastAnalysisTimerRef.current = null;
+      }
       if (mode === 'computer' && analyzeLastEnabled && analysisPermitted) {
-        window.setTimeout(() => {
+        const analysisReqId = ++lastAnalysisReqIdRef.current;
+        lastAnalysisTimerRef.current = window.setTimeout(() => {
+          lastAnalysisTimerRef.current = null;
+          if (analysisReqId !== lastAnalysisReqIdRef.current) return;
           try {
             const analysis = analyzeLastMoveGuarded(
               fenBefore,
@@ -710,11 +731,15 @@ export default function App() {
               moverColor,
               policyContext,
             );
-            setLastAnalysis(analysis);
+            if (analysisReqId === lastAnalysisReqIdRef.current) {
+              setLastAnalysis(analysis);
+            }
           } catch {
-            setLastAnalysis(null);
+            if (analysisReqId === lastAnalysisReqIdRef.current) {
+              setLastAnalysis(null);
+            }
           }
-        }, 60);
+        }, 720);
       }
     },
     [
